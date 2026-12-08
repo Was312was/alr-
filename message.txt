@@ -60,6 +60,9 @@
                limb-touch blacklist; generic-UI-remote filter; context filter
     v20.21.1: fix loadstring "Out of local registers" — hoist top-level helpers
                to globals, keep main-chunk locals under the 200 limit
+    v20.21.2: filter NPC/rig limbs from suspicious parts & invisible items;
+               M:SS countdowns; disabled-badge listener header says REMNANTS
+    v20.21.3: drop UI re-entrancy / AbsoluteSizeChanged / Enum.KeyCode log spam
 --]]
 
 local HttpService      = game:GetService("HttpService")
@@ -77,7 +80,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.21.1"
+local ANALYZER_VERSION = "v20.21.3"
 
 -- v20.18.4: generic badge words must not drive matching. "event" alone matched
 -- 60 BreakEvent/DarknessPart props and 10 remotes on the RB Battles badge.
@@ -1950,6 +1953,8 @@ local SC_LOG_TEXT_DROP = {
 }
 local SC_LOG_TEXT_PATTERNS = {
     "spamjumpfix", "hdadminstartercharacter", "hdadmin",
+    "maximum event re-entrancy", "refreshcanvas", "absolutesizechanged",
+    "enum.keycode",
 }
 function SignalCluster.hookLog()
     local svc = game:GetService("LogService")
@@ -2492,6 +2497,7 @@ function PassiveWatcher.start()
         local function _isCountdown(txt)
             local low = tostring(txt or ""):lower()
             return low:match("%d+:%d+:%d+") ~= nil
+                or low:match("^%d+:%d+$") ~= nil
                 or low:find("starts in", 1, true) ~= nil
                 or low:find("ends in", 1, true) ~= nil
                 or low:find("unlocks in", 1, true) ~= nil
@@ -3941,6 +3947,18 @@ end
 -- ═════════════════════════════════════════════════════════════════════════════
 WorldScan = {}
 
+local RIG_PART_NAMES = {
+    head = true, torso = true, ["upper torso"] = true, ["lower torso"] = true,
+    humanoidrootpart = true, ["left arm"] = true, ["right arm"] = true,
+    ["left leg"] = true, ["right leg"] = true,
+    ["left upper arm"] = true, ["right upper arm"] = true,
+    ["left lower arm"] = true, ["right lower arm"] = true,
+    ["left upper leg"] = true, ["right upper leg"] = true,
+    ["left lower leg"] = true, ["right lower leg"] = true,
+    ["left foot"] = true, ["right foot"] = true,
+    ["left hand"] = true, ["right hand"] = true,
+}
+
 local QUESTY_NOUNS = {
     "key","secret","gift","quest","hidden","relic","fragment","shard","rune",
     "orb","token","amulet","charm","sigil","scroll","note","page","journal",
@@ -4017,8 +4035,10 @@ function WorldScan.gather(opts)
                 local plr = model and game:GetService("Players"):GetPlayerFromCharacter(model)
                 local nameL = d.Name:lower()
                 local m = _containsAny(nameL, QUESTY_NOUNS)
-                if plr then
-                    -- player character body parts are never quest surfaces
+                local isRig = RIG_PART_NAMES[nameL]
+                    or (model and model:FindFirstChildOfClass("Humanoid") ~= nil)
+                if plr or isRig then
+                    -- player/NPC rig limbs are not quest surfaces
                 elseif m then
                     table.insert(out.suspiciousParts, {
                         path = d:GetFullName(),
@@ -8105,6 +8125,7 @@ function scanInvisibleItems(cancelled)
             if not isDollar and not engineNoise and not absurd and not isDebris
                and not isMapNoise
                and not _isVehicleNoise(d:GetFullName())
+               and not RIG_PART_NAMES[nm]
                and not _GENERIC_PART_NAMES[nm] and #nm > 2 then
                 local path = fullLower
                 -- skip character/rig internals (secondary check)
@@ -15785,9 +15806,18 @@ local function buildGui()
                 end
             end
             liveListeners = deduped
+            local badgeDisabled = badge and badge.enabled == false
             push("╔══════════════════════════════════════════════╗")
-            push("║  ⚡ LIVE LISTENERS FOUND — STILL AWARDABLE?  ║")
+            if badgeDisabled then
+                push("║  ⛔ DISABLED BADGE — LISTENERS ARE REMNANTS  ║")
+            else
+                push("║  ⚡ LIVE LISTENERS FOUND — STILL AWARDABLE?  ║")
+            end
             push("╚══════════════════════════════════════════════╝")
+            if badgeDisabled then
+                push("   Badge is disabled on Roblox. AwardBadge is refused;")
+                push("   these listeners only show the old route, not a live reward.")
+            end
             if badgeIsNumbered and anyNseq then
                 push(string.format("   (filtered to %d listener(s) matching '%s' — sibling quests hidden)",
                     #liveListeners, badge.name))

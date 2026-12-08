@@ -63,6 +63,8 @@
     v20.21.2: filter NPC/rig limbs from suspicious parts & invisible items;
                M:SS countdowns; disabled-badge listener header says REMNANTS
     v20.21.3: drop UI re-entrancy / AbsoluteSizeChanged / Enum.KeyCode log spam
+    v20.22.0: perf pass — cached WorldScan/WorldHintScanner/auto-scale, reusable
+               probes, faster BFS, fewer watchdog/passive connections
 --]]
 
 local HttpService      = game:GetService("HttpService")
@@ -75,12 +77,13 @@ local CollectionService = game:GetService("CollectionService")
 local CoreGui          = game:GetService("CoreGui")
 
 local LocalPlayer = Players.LocalPlayer
+local AUTOSCALE_CACHE: any = {}
 local UniverseId  = game.GameId
 local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.21.3"
+local ANALYZER_VERSION = "v20.22.0"
 
 -- v20.18.4: generic badge words must not drive matching. "event" alone matched
 -- 60 BreakEvent/DarknessPart props and 10 remotes on the RB Battles badge.
@@ -125,15 +128,20 @@ function safeDescendants(root, cap, timeLimit)
     local t0 = os.clock()
     local queue = { root }
     local qi = 1
-    while qi <= #queue do
+    local outN = 0
+    local qN = 1
+    while qi <= qN do
         local node = queue[qi]
         qi = qi + 1
-        local ok, children = pcall(function() return node:GetChildren() end)
+        local ok, children = pcall(node.GetChildren, node)
         if ok and children then
-            for _, ch in ipairs(children) do
-                out[#out + 1] = ch
-                if #out >= cap then return out end
-                queue[#queue + 1] = ch
+            for i = 1, #children do
+                local ch = children[i]
+                outN = outN + 1
+                out[outN] = ch
+                if outN >= cap then return out end
+                qN = qN + 1
+                queue[qN] = ch
             end
         end
         if (os.clock() - t0) > timeLimit then break end
@@ -711,6 +719,11 @@ local PROGRESS_EVERY    = 20
 -- tier massive(>30k ws, >8k)             → 5× caps  (warn: 20-45 sec scan)
 local lastScaleReport = nil
 function autoScaleCaps()
+    -- v20.22: cap probe is expensive on huge games; cache per place for 60s
+    local now = os.clock()
+    if AUTOSCALE_CACHE.place == PlaceId and (now - (AUTOSCALE_CACHE.at or 0)) < 60 then
+        return AUTOSCALE_CACHE.tier, AUTOSCALE_CACHE.mult
+    end
     -- quick-count: cap probe at 15k so this stays fast
     local wsCount = 0
     local scCount = 0
@@ -758,6 +771,10 @@ function autoScaleCaps()
         "game-size: %s · ws=%d · scripts=%d (sample) · caps ×%.1f\n   MAX_SCRIPTS=%d · MAX_WS_DESC=%d · MAX_GC_OBJS=%d · MAX_HITS=%d",
         tier, wsCount, scCount, mult,
         MAX_SCRIPTS, MAX_WS_DESC, MAX_GC_OBJS, MAX_HITS)
+    AUTOSCALE_CACHE.place = PlaceId
+    AUTOSCALE_CACHE.at = os.clock()
+    AUTOSCALE_CACHE.tier = tier
+    AUTOSCALE_CACHE.mult = mult
     return tier, mult
 end
 
@@ -2476,8 +2493,8 @@ function PassiveWatcher.start()
             end)
             if ok2 and acs then table.insert(PassiveWatcher.conns, acs); wired = wired + 1 end
         end
-        local ok_d, descs = pcall(function() return root:GetDescendants() end)
-        if ok_d and descs then for _, d in ipairs(descs) do pcall(watch, d) end end
+        local descs = safeDescendants(root, 3000, 1)
+        if descs then for _, d in ipairs(descs) do pcall(watch, d) end end
         local dac = root.DescendantAdded:Connect(function(d) pcall(watch, d) end)
         table.insert(PassiveWatcher.conns, dac); wired = wired + 1
     end
@@ -3946,6 +3963,7 @@ end
 -- Also mines ReplicatedStorage ModuleScript returns that look like config tables.
 -- ═════════════════════════════════════════════════════════════════════════════
 WorldScan = {}
+WorldScan._cache = {}
 
 local RIG_PART_NAMES = {
     head = true, torso = true, ["upper torso"] = true, ["lower torso"] = true,
@@ -3998,11 +4016,17 @@ end
 
 function WorldScan.gather(opts)
     opts = opts or {}
+    local maxEach = opts.maxEach or 60
+    -- v20.22: multiple report phases call this; cache per place for 10s
+    local cacheKey = tostring(PlaceId)
+    local cached = WorldScan._cache[cacheKey]
+    if cached and (os.clock() - cached.t) < 10 and (cached.maxEach or 0) >= maxEach then
+        return cached.data
+    end
     local out = {
         prompts = {}, clickers = {}, textBoxes = {},
         suspiciousParts = {}, seats = {}, remotes = {}, moduleConfigs = {},
     }
-    local maxEach = opts.maxEach or 60
     local t0 = os.clock()
     -- v20.18: fetch descendant lists once. DTI/World Zero are large enough that
     -- repeated GetDescendants() calls are themselves multi-second stalls.
@@ -4153,6 +4177,7 @@ function WorldScan.gather(opts)
         end
         out.suspiciousParts = deduped
     end
+    WorldScan._cache[cacheKey] = { t = os.clock(), data = out, maxEach = maxEach }
     return out
 end
 
@@ -5174,8 +5199,11 @@ function ReplicationWatchdog.start()
         if descs then
             local n = 0
             for _, d in ipairs(descs) do
-                hookInstance(d); n = n + 1
-                if n > 2000 then break end
+                if not _rwIgnore(d) then
+                    hookInstance(d)
+                    n = n + 1
+                end
+                if n > 700 then break end
             end
         end
         local ok_a, dac = pcall(function()
@@ -5415,6 +5443,7 @@ end
 -- Synthesize can rank them: numeric > alnum-code > phrase-hint > mere-token.
 -- ═════════════════════════════════════════════════════════════════════════════
 local WorldHintScanner = {}
+WorldHintScanner._cache = {}
 
 local HINT_PROP_TOKENS = {
     "sign","note","chalkboard","plaque","scroll","tablet","rune","inscription",
@@ -5512,6 +5541,11 @@ end
 function WorldHintScanner.scan(opts)
     opts = opts or {}
     local maxItems = opts.maxItems or 300
+    local cacheKey = tostring(PlaceId)
+    local cached = WorldHintScanner._cache[cacheKey]
+    if cached and (os.clock() - cached.t) < 10 and (cached.maxItems or 0) >= maxItems then
+        return cached.data
+    end
     local hints = {}
     local seen = {}
     local t0 = os.clock()
@@ -5911,6 +5945,7 @@ function WorldHintScanner.scan(opts)
         return nil
     end)
 
+    WorldHintScanner._cache[cacheKey] = { t = os.clock(), data = hints, maxItems = maxItems }
     return hints
 end
 

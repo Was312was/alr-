@@ -53,6 +53,11 @@
                safeDescendants(); wrap passive snapshots in pcall for deep trees
     v20.20.15: guard structural-fingerprint/collectible scans with pcall; drop
                stack-error logs; stop passive heartbeat after a C-stack crash
+    v20.20.16: guard huntWeirdNames/huntPhysicsAnomalies inside synthesis so a
+               C-stack overflow degrades to empty hints instead of killing it
+    v20.21.0: copy button truncation fallback; QIE version header; base64/sign
+               dedup; inventory/emote/action correlation; countdown filter;
+               limb-touch blacklist; generic-UI-remote filter; context filter
 --]]
 
 local HttpService      = game:GetService("HttpService")
@@ -70,7 +75,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.20.15"
+local ANALYZER_VERSION = "v20.21.0"
 
 -- v20.18.4: generic badge words must not drive matching. "event" alone matched
 -- 60 BreakEvent/DarknessPart props and 10 remotes on the RB Battles badge.
@@ -131,6 +136,12 @@ local function safeDescendants(root, cap, timeLimit)
     return out
 end
 
+local function truncName(s, n)
+    s = tostring(s or "?")
+    if #s > n then return s:sub(1, n - 1) .. "…" end
+    return s
+end
+
 -- v20.18.2: one workspace snapshot per analysis. DTI/World Zero have enough
 -- instances that 15+ full GetDescendants() walks were the formatting stall.
 local _wsCache, _wsCacheAt, _wsCachePlace = nil, 0, nil
@@ -148,6 +159,8 @@ end
 -- executor globals + forward declarations (also silences unknown-global diagnostics)
 local syn = nil
 pcall(function() syn = getfenv(0).syn end)
+local _writeclipboard = nil
+pcall(function() _writeclipboard = getfenv(0).writeclipboard end)
 local NetCorr  -- assigned in the net-correlator section below
 local PassiveWatcher  -- assigned in the passive-watcher section below (v20.16)
 local QIE  -- quest inference engine (v20.17)
@@ -1575,6 +1588,17 @@ local TOUCH_NOISE = {
     ["join the dance"] = true, ["dancefloor"] = true, ["dance floor"] = true,
     ["baseplate"] = true, ["base plate"] = true, ["roadpart"] = true,
     ["ground"] = true,
+    -- v20.21: NPC/player limb physics — walking through an NPC is not a quest
+    ["head"] = true, ["torso"] = true, ["upper torso"] = true,
+    ["lower torso"] = true, ["humanoidrootpart"] = true,
+    ["left arm"] = true, ["right arm"] = true,
+    ["left leg"] = true, ["right leg"] = true,
+    ["left upper arm"] = true, ["right upper arm"] = true,
+    ["left lower arm"] = true, ["right lower arm"] = true,
+    ["left upper leg"] = true, ["right upper leg"] = true,
+    ["left lower leg"] = true, ["right lower leg"] = true,
+    ["left foot"] = true, ["right foot"] = true,
+    ["left hand"] = true, ["right hand"] = true,
 }
 local TOUCH_COOLDOWN = 1.5
 
@@ -2463,8 +2487,17 @@ function PassiveWatcher.start()
         local uiCoalesce = {}
         local uiHooks = 0
         local UI_HOOK_MAX = 250
+        local function _isCountdown(txt)
+            local low = tostring(txt or ""):lower()
+            return low:match("%d+:%d+:%d+") ~= nil
+                or low:find("starts in", 1, true) ~= nil
+                or low:find("ends in", 1, true) ~= nil
+                or low:find("unlocks in", 1, true) ~= nil
+                or low:find("opens in", 1, true) ~= nil
+                or low:find("closes in", 1, true) ~= nil
+        end
         local function _emitUiText(d, txt)
-            if #txt < 2 then return end
+            if #txt < 2 or _isCountdown(txt) then return end
             _pwPush(PassiveWatcher.uiTextChanges, {
                 where = d:GetFullName(), text = txt,
                 clock = os.clock(), t = os.date("%H:%M:%S"),
@@ -2480,6 +2513,7 @@ function PassiveWatcher.start()
                 local ok, tc = pcall(function()
                     return d:GetPropertyChangedSignal("Text"):Connect(function()
                         local txt = tostring(d.Text or ""):sub(1, 160)
+                        if _isCountdown(txt) then return end
                         local now = os.clock()
                         local e = uiCoalesce[key]
                         if e then
@@ -4118,6 +4152,25 @@ end
 -- ═════════════════════════════════════════════════════════════════════════════
 local BadgeRelevance = {}
 
+-- v20.21: verbs that turn an inventory item into an actionable lead
+local TOOL_ACTION_WORDS = {
+    "dance", "drink", "throw", "wear", "eat", "use", "drop", "equip",
+    "smash", "stir", "blow", "light", "ignite", "pour", "mix", "plant",
+    "grow", "water", "harvest", "pick",
+}
+
+local GENERIC_UI_REMOTES = {
+    "favoritebadge", "badgeannouncement", "sendmessage", "chat",
+    "notification", "announcement", "toast", "popup",
+}
+local function _isGenericUiRemote(path)
+    local p = tostring(path or ""):lower()
+    for _, s in ipairs(GENERIC_UI_REMOTES) do
+        if p:find(s, 1, true) then return true end
+    end
+    return false
+end
+
 local NOISE_TOKENS = {
     "spawn","lobby","teleport","shop","buy","purchase","sell","trade","admin",
     "chat","menu","close","hide","show","settings","music","sfx","volume",
@@ -4669,8 +4722,35 @@ function DormantContent.scan()
                             end
                         end
                         if matched then
-                            add({ path = d:GetFullName(), kind = "dormant-named",
-                                  match = matched, class = d.ClassName })
+                            -- v20.21: weak name tokens (event/hidden/secret/stage/dev)
+                            -- need a second dormancy signal. Active RemoteEvents/
+                            -- BindableEvents are not dormant just because "Event"
+                            -- is in the name.
+                            local weak = (matched == "event" or matched == "hidden"
+                                or matched == "secret" or matched == "stage" or matched == "dev")
+                            local strongSignal = not weak
+                            if weak then
+                                if d:IsA("RemoteEvent") or d:IsA("RemoteFunction")
+                                   or d:IsA("BindableEvent") or d:IsA("ProximityPrompt") then
+                                    strongSignal = false
+                                elseif d:IsA("LuaSourceContainer") then
+                                    pcall(function() strongSignal = (d.Disabled == true) end)
+                                end
+                                if not strongSignal then
+                                    pcall(function()
+                                        for _, key in ipairs(DORMANT_ATTR_KEYS) do
+                                            if d:GetAttribute(key) ~= nil then
+                                                strongSignal = true
+                                                break
+                                            end
+                                        end
+                                    end)
+                                end
+                            end
+                            if strongSignal then
+                                add({ path = d:GetFullName(), kind = "dormant-named",
+                                      match = matched, class = d.ClassName })
+                            end
                         end
                         -- attributes flagging unreleased/scheduled content.
                         -- probing GetAttribute 17x on 100k parts is a stall.
@@ -5325,16 +5405,28 @@ local QUESTY_ATTR_KEYS = {
     "riddle","phrase","password","token","seed","challenge","solution",
 }
 
+local _NON_CODE_IDENT = {
+    humanoidrootpart = true, humanoid = true, basepart = true, part = true,
+    meshpart = true, model = true, unionoperation = true, accessory = true,
+    thumbnailkeyframe = true, thumbnailbundleid = true, thumbnailzoom = true,
+    currentanimid = true, coinvalue = true, animationid = true, soundid = true,
+    ["workspace"] = true, ["replicatedstorage"] = true,
+}
+
 local function _codeShape(s)
     if type(s) ~= "string" then return nil end
     local trim = s:gsub("^%s+",""):gsub("%s+$","")
     if #trim < 2 or #trim > 120 then return nil end
+    local lowTrim = trim:lower()
     -- pure numeric code
     if trim:match("^%d%d%d+$") then return "numeric" end
     -- ALL-CAPS-DIGITS-DASHES
     if trim:match("^[A-Z0-9_%-%.]+$") and trim:find("%d") and #trim >= 4 then return "code-caps" end
-    -- base64-shaped
-    if #trim >= 12 and #trim % 4 == 0 and trim:match("^[A-Za-z0-9+/]+=*$") then return "base64" end
+    -- base64-shaped (must contain a digit; reject engine/property identifiers)
+    if #trim >= 12 and #trim % 4 == 0 and trim:match("^[A-Za-z0-9+/]+=*$")
+       and trim:find("%d") and not _NON_CODE_IDENT[lowTrim] then
+        return "base64"
+    end
     -- alphanumeric passphrase (no spaces, has digit + letter)
     if trim:match("^[%w_%-]+$") and #trim >= 5 and #trim <= 40
        and trim:find("%a") and trim:find("%d") then return "alnum-code" end
@@ -5402,8 +5494,14 @@ function WorldHintScanner.scan(opts)
     local seen = {}
     local t0 = os.clock()
     local function push(entry)
-        local key = (entry.kind or "") .. "|" .. (entry.where or "") .. "|" ..
-                    tostring(entry.text or entry.value or entry.name or "")
+        local nameKey = tostring(entry.name or entry.text or entry.value or "")
+        local key = (entry.kind or "") .. "|" .. (entry.where or "") .. "|" .. nameKey
+        -- v20.21: collapse duplicate Sign/Part hint clusters by name + 5-stud bucket
+        if entry.pos and (entry.kind == "hint-prop" or entry.kind == "name-code") then
+            key = string.format("%s|%s|%d,%d,%d", entry.kind or "?", nameKey,
+                math.floor(entry.pos.X / 5), math.floor(entry.pos.Y / 5),
+                math.floor(entry.pos.Z / 5))
+        end
         if seen[key] then return end
         seen[key] = true
         if #hints < maxItems then table.insert(hints, entry) end
@@ -5454,6 +5552,7 @@ function WorldHintScanner.scan(opts)
                         push({
                             kind = "name-code", shape = shape, name = d.Name,
                             class = cls, where = d:GetFullName(),
+                            pos = d:IsA("BasePart") and d.Position or nil,
                         })
                     end
                 end
@@ -5545,6 +5644,7 @@ function WorldHintScanner.scan(opts)
                     push({
                         kind = "hint-prop", token = hintTok, name = d.Name,
                         class = cls, where = d:GetFullName(),
+                        pos = d:IsA("BasePart") and d.Position or nil,
                     })
                 end
 
@@ -5830,9 +5930,17 @@ function WorldHintScanner.topCodes(hints, max)
                 local n = tostring(h.name or ""):lower()
                 if n:find("coin", 1, true) or n:find("currency", 1, true)
                    or n:find("cash", 1, true) or n:find("money", 1, true)
-                   or n:find("price", 1, true) then skip = true end
+                   or n:find("price", 1, true) or n:find("thumbnail", 1, true)
+                   or n:find("keyframe", 1, true) or n:find("anim", 1, true)
+                   or n:find("zoom", 1, true) or n:find("rotation", 1, true)
+                   or n:find("bundleid", 1, true) then skip = true end
             end
             local code = h.text or h.value or h.name or h.concat
+            local codeStr = tostring(code or "")
+            -- float/coordinate-shaped values are not passcodes
+            if codeStr:match("^%-?%d+%.%d+") or codeStr:match("_%-?%d+%.%d+_") then
+                skip = true
+            end
             if not skip and code ~= nil then
                 local key = tostring(code)
                 if not seen[key] then
@@ -5951,6 +6059,58 @@ function QIE.coldInference(badgeId, scripts, badgeDesc, badgeName)
         end
     end
 
+    -- v20.21: emote-command badges (/e dance4) — the command is the strongest token
+    local emoteCommand = tostring(badgeName or ""):match("^/e%s*(%S+)")
+    if emoteCommand and #emoteCommand > 0 then
+        local ek = emoteCommand:lower()
+        tokens[ek] = (tokens[ek] or 0) + 10
+    end
+
+    -- v20.21: match inventory items by badge token/action verb
+    local matchedInventory = {}
+    do
+        local seenInv = {}
+        local badgeLow = ((badgeName or "") .. " " .. (badgeDesc or "")):lower()
+        local function consider(name, class)
+            if not name or seenInv[name] then return end
+            local low = tostring(name):lower()
+            local score = BadgeRelevance.score(tostring(name), tokens)
+            for tok in pairs(tokens) do
+                if #tok >= 3 and low:find(tok, 1, true) then
+                    score = score + 2
+                end
+            end
+            for _, verb in ipairs(TOOL_ACTION_WORDS) do
+                if badgeLow:find(verb, 1, true) and low:find(verb, 1, true) then
+                    score = score + 3
+                end
+            end
+            if score >= 1 then
+                seenInv[name] = true
+                table.insert(matchedInventory, {
+                    name = name, class = class, _relevance = score,
+                })
+            end
+        end
+        local okB, bp = pcall(function()
+            return LocalPlayer and LocalPlayer:FindFirstChild("Backpack")
+        end)
+        if okB and bp then
+            for _, it in ipairs(bp:GetChildren()) do consider(it.Name, it.ClassName) end
+        end
+        if LocalPlayer and LocalPlayer.Character then
+            for _, it in ipairs(LocalPlayer.Character:GetChildren()) do
+                if it:IsA("Tool") then consider(it.Name, it.ClassName) end
+            end
+        end
+        for _, rec in ipairs(PassiveWatcher.backpackAdds or {}) do
+            consider(rec.name, rec.class)
+        end
+        table.sort(matchedInventory, function(a, b)
+            return (a._relevance or 0) > (b._relevance or 0)
+        end)
+    end
+
     -- rank everything by relevance to THIS badge; drop zero-score noise
     local relevance = { tokens = tokens, awardSitePath = awardSitePath }
     local remotesRanked, remotesDrop = BadgeRelevance.rank(world.remotes,
@@ -6011,6 +6171,8 @@ function QIE.coldInference(badgeId, scripts, badgeDesc, badgeName)
         gateMatches = gateMatches,
         badgeDesc = badgeDesc,
         badgeName = badgeName,
+        matchedInventory = matchedInventory,
+        emoteCommand = emoteCommand,
         -- diagnostics
         _relevance = relevance,
         _dropped = {
@@ -6346,6 +6508,32 @@ function QIE.synthesize(cold, badgeName, badgeDesc)
     -- unless `_fallbackUsed` is true (nothing survived). Highest-scoring items
     -- surface first within each category.
     local function relevant(it) return (it and (it._relevance or 0) > 0) end
+    -- v20.21: inventory + emote + location-action leads
+    if cold.emoteCommand and #cold.emoteCommand > 0 then
+        nudge(string.format(
+            "Use the chat emote `/e %s` while standing on the surface/part that shares the badge's token.",
+            cold.emoteCommand))
+    end
+    local function _sharedWord(a, b)
+        a, b = tostring(a or ""):lower(), tostring(b or ""):lower()
+        for tok in a:gmatch("[%a]+") do
+            if #tok >= 4 and b:find(tok, 1, true) then return tok end
+        end
+        return nil
+    end
+    for _, inv in ipairs(cold.matchedInventory or {}) do
+        nudge(string.format(
+            "You are holding `%s` — it matches this badge's token/action. Try using it.",
+            inv.name))
+        for _, part in ipairs(cold.suspiciousParts or {}) do
+            local shared = _sharedWord(inv.name, part.path)
+            if shared then
+                nudge(string.format(
+                    "Equip `%s`, go to `%s`, and use it there (shared token: %s).",
+                    inv.name, part.path, shared))
+            end
+        end
+    end
     for _, mc in ipairs(cold.moduleConfigs or {}) do
         if relevant(mc) or cold._fallbackUsed then
             nudge(string.format("Try the leaked code `%s` (found as %s in %s) on any TextBox or a `:FireServer` with a string arg.",
@@ -6353,7 +6541,7 @@ function QIE.synthesize(cold, badgeName, badgeDesc)
         end
     end
     for _, r in ipairs(cold.candidateRemotes or {}) do
-        if relevant(r) or cold._fallbackUsed then
+        if (relevant(r) or cold._fallbackUsed) and not _isGenericUiRemote(r.path) then
             -- v20.17.5: show arg shape(s) from real caller sites
             local argStr = ""
             if r.argShapes and next(r.argShapes) then
@@ -14940,11 +15128,19 @@ local function buildGui()
         for _, kw in ipairs(descData.keywords) do
             if #kw >= 4 and not SCAN_STOP_TOKENS[kw] then table.insert(extraPatterns, kw) end
         end
-        local weirdHints = huntWeirdNames(function() return false end, extraPatterns)
+        local weirdHints = {}
+        do
+            local okW, w = pcall(huntWeirdNames, function() return false end, extraPatterns)
+            if okW and w then weirdHints = w end
+        end
 
         -- NEW v8: physics-anomaly scan — finds "The Well" style triggers that
         -- name-based hunt can't see (generic names like "Part", "Invisible")
-        local physicsAnomalies = huntPhysicsAnomalies(function() return false end)
+        local physicsAnomalies = {}
+        do
+            local okP, p = pcall(huntPhysicsAnomalies, function() return false end)
+            if okP and p then physicsAnomalies = p end
+        end
         local physTokens = {}
         for _, t in ipairs(tokens) do
             if #t >= 4 and not SCAN_STOP_TOKENS[t] then physTokens[#physTokens + 1] = t end
@@ -16417,6 +16613,20 @@ local function buildGui()
         push("   works when the model is 'Part' and the badge has no metadata.")
         push("")
         push(string.format("▶ A · INTERACTION INVENTORY [OBSERVED · raw — not a route] (%d)", #cands))
+        local invHint
+        do
+            local bp = LocalPlayer and LocalPlayer:FindFirstChild("Backpack")
+            if bp then
+                for _, it in ipairs(bp:GetChildren()) do
+                    local l = it.Name:lower()
+                    if l:find("potion", 1, true) or l:find("key", 1, true)
+                       or l:find("cheez", 1, true) or l:find("burger", 1, true) then
+                        invHint = it.Name
+                        break
+                    end
+                end
+            end
+        end
         for i, c in ipairs(cands) do
             if i > 18 then push(string.format("   ...+%d more", #cands - 18)); break end
             local posStr = c.pos and string.format(" @(%.0f,%.0f,%.0f)", c.pos.X, c.pos.Y, c.pos.Z) or ""
@@ -16425,9 +16635,18 @@ local function buildGui()
             push("        " .. tostring(c.path):sub(1, 70))
             if c.detail then push("        " .. tostring(c.detail):sub(1, 50)) end
             if c.tag then push("        tag: " .. tostring(c.tag)) end
+            if c.inst and c.inst:IsA("ProximityPrompt") and c.inst.Enabled == false then
+                push(string.format("        💡 DISABLED PROMPT: %s. Try equipping %s to enable it.",
+                    tostring(c.name), invHint or "a matching key/potion/tool"))
+            end
             if c.scripts and #c.scripts > 0 then
-                push("        script: " .. tostring(c.scripts[1].script):sub(1, 55)
-                    .. " (" .. tostring(c.scripts[1].via or "?") .. ")")
+                local sc = c.scripts[1]
+                local via = tostring(sc.via or "?")
+                local spath = tostring(sc.script or "")
+                -- drop false fallback attribution (script name "Workspace")
+                if via ~= "Workspace" and not spath:match("%.Workspace$") then
+                    push("        script: " .. spath:sub(1, 55) .. " (" .. via .. ")")
+                end
             end
             if c.remotes and #c.remotes > 0 then
                 push("        remotes: " .. table.concat(c.remotes, ", "):sub(1, 75))
@@ -16959,6 +17178,14 @@ local function buildGui()
 
         local out = {}
         crashOut = out
+        local unrelatedGlobal = {}
+        local function _sharesBadgeToken(text)
+            local low = tostring(text or ""):lower()
+            for tok in pairs(tokens) do
+                if #tok >= 3 and low:find(tok, 1, true) then return true end
+            end
+            return false
+        end
         local outChars = 0
         local outTruncated = false
         local MAX_OUT_CHARS = 500000
@@ -17033,7 +17260,7 @@ local function buildGui()
                             push(string.format("        ...+%d more", #causal.required - 10)); break
                         end
                         push(string.format("     · %s:%s  [%d/%d sessions · %.0f%%]",
-                            r.method, (r.remote or ""):sub(1, 50),
+                            r.method, truncName(r.remote, 50),
                             r.sessions, r.totalSessions, r.frequency * 100))
                         if #r.uniqueArgs == 1 then
                             push(string.format("         args (stable): %s", (r.uniqueArgs[1] or ""):sub(1, 80)))
@@ -17051,7 +17278,7 @@ local function buildGui()
                             push(string.format("        ...+%d more", #causal.conditional - 8)); break
                         end
                         push(string.format("     · %s:%s  [%d/%d · %.0f%%]",
-                            r.method, (r.remote or ""):sub(1, 50),
+                            r.method, truncName(r.remote, 50),
                             r.sessions, r.totalSessions, r.frequency * 100))
                     end
                     push("")
@@ -17439,8 +17666,13 @@ local function buildGui()
                     push(string.format("          local hrp=game.Players.LocalPlayer.Character.HumanoidRootPart"))
                     push(string.format("          hrp.CFrame = CFrame.new(%.0f, %.0f, %.0f)",
                         b.pos.X, b.pos.Y + 3, b.pos.Z))
-                    push(string.format("          task.wait(0.3); fireproximityprompt(workspace:FindFirstChild(\"%s\", true):FindFirstChildOfClass(\"ProximityPrompt\"))",
-                        (b.parentName or ""):gsub('"', '\\"')))
+                    if b.isClickDetector then
+                        push(string.format("          task.wait(0.3); fireclickdetector(workspace:FindFirstChild(\"%s\", true):FindFirstChildOfClass(\"ClickDetector\"))",
+                            (b.parentName or ""):gsub('"', '\\"')))
+                    else
+                        push(string.format("          task.wait(0.3); fireproximityprompt(workspace:FindFirstChild(\"%s\", true):FindFirstChildOfClass(\"ProximityPrompt\"))",
+                            (b.parentName or ""):gsub('"', '\\"')))
+                    end
                 end
                 push("")
             end
@@ -18722,7 +18954,7 @@ local function buildGui()
         pcall(function()
             if not QIE then return end
             push("")
-            push("╔════ QUEST INFERENCE ENGINE v20.18.11 (zero-prior-knowledge first) ════╗")
+            push(string.format("╔════ QUEST INFERENCE ENGINE %s (zero-prior-knowledge first) ════╗", ANALYZER_VERSION))
 
             -- 1. badge metadata — already fetched from the web API. never call
             -- GetBadgeInfoAsync here: client-side it can yield indefinitely and
@@ -18810,11 +19042,17 @@ local function buildGui()
 
             -- 2b. world scan — remotes, suspicious parts, prompts, textboxes, module configs
             if cold.candidateRemotes and #cold.candidateRemotes > 0 then
-                push(string.format("   📡 candidate remotes (name-matched): %d", #cold.candidateRemotes))
-                for i, r in ipairs(cold.candidateRemotes) do
-                    if i > 8 then break end
-                    push(string.format("      %s  [%s]  ← matches %q",
-                        r.path, r.class, r.matched or "?"))
+                local relevantRemotes = {}
+                for _, r in ipairs(cold.candidateRemotes) do
+                    if not _isGenericUiRemote(r.path) then table.insert(relevantRemotes, r) end
+                end
+                if #relevantRemotes > 0 then
+                    push(string.format("   📡 candidate remotes (name-matched): %d", #relevantRemotes))
+                    for i, r in ipairs(relevantRemotes) do
+                        if i > 8 then break end
+                        push(string.format("      %s  [%s]  ← matches %q",
+                            r.path, r.class, r.matched or "?"))
+                    end
                 end
             end
             if cold.moduleConfigs and #cold.moduleConfigs > 0 then
@@ -18886,7 +19124,7 @@ local function buildGui()
             -- v20.17.5: candidate remote caller counts (showing actual arg shapes)
             local remoteCallerShown = false
             for _, r in ipairs(cold.candidateRemotes or {}) do
-                if r.argShapes and next(r.argShapes) then
+                if r.argShapes and next(r.argShapes) and not _isGenericUiRemote(r.path) then
                     if not remoteCallerShown then
                         push("   🔌 candidate-remote arg shapes (from real callers):")
                         remoteCallerShown = true
@@ -19163,7 +19401,13 @@ local function buildGui()
                         local key = tostring(where or "?") .. "|" .. txt
                         if not seenSign[key] then
                             seenSign[key] = true
-                            table.insert(signs, { text = txt, where = where, tag = tag })
+                            if tag == "surface-text" and not _sharesBadgeToken(txt) then
+                                table.insert(unrelatedGlobal, {
+                                    kind = "surface-text", text = txt, where = where,
+                                })
+                            else
+                                table.insert(signs, { text = txt, where = where, tag = tag })
+                            end
                         end
                     end
                 end
@@ -19190,9 +19434,20 @@ local function buildGui()
                     or metaL:find("cipher", 1, true) ~= nil
                 if codeRelevant then
                     local top = WorldHintScanner.topCodes(cold.worldHints, 8)
-                    if #top > 0 then
+                    local relevantTop = {}
+                    for _, r in ipairs(top) do
+                        local srcLabel = r.source.where or r.source.parentPath or "?"
+                        if _sharesBadgeToken(tostring(r.code)) or _sharesBadgeToken(srcLabel) then
+                            table.insert(relevantTop, r)
+                        else
+                            table.insert(unrelatedGlobal, {
+                                kind = "code", text = tostring(r.code), where = srcLabel,
+                            })
+                        end
+                    end
+                    if #relevantTop > 0 then
                         push("   🎯 ranked code candidates to try on passcode TextBoxes:")
-                        for i, r in ipairs(top) do
+                        for i, r in ipairs(relevantTop) do
                             local srcLabel = r.source.where or r.source.parentPath or "?"
                             local tag = r.source.sortMethod and ("  [" .. tostring(r.source.sortMethod) .. "]") or ""
                             push(string.format("      %d. %q  (rank=%d, from %s)%s",
@@ -19274,6 +19529,23 @@ local function buildGui()
         if diagPath then
             push("")
             push("📊 diag → " .. diagPath)
+        end
+
+        -- v20.21: unrelated global data is separated from badge leads
+        if #unrelatedGlobal > 0 then
+            local seenU, shownU = {}, 0
+            push("")
+            push("⚠️ UNRELATED GLOBAL DATA (not this badge — reference only):")
+            for _, u in ipairs(unrelatedGlobal) do
+                local key = tostring(u.kind) .. "|" .. tostring(u.text) .. "|" .. tostring(u.where)
+                if not seenU[key] and shownU < 20 then
+                    seenU[key] = true
+                    shownU = shownU + 1
+                    push(string.format("   · [%s] %q @ %s",
+                        tostring(u.kind), tostring(u.text):sub(1, 80),
+                        tostring(u.where or "?"):sub(1, 90)))
+                end
+            end
         end
 
         finish(table.concat(out, "\n"))
@@ -19395,20 +19667,40 @@ local function buildGui()
         local full = table.concat(out, "\n")
         local copied = false
         local clipboardCap = 150000
-        if #full <= clipboardCap then
-            if setclipboard then
-                local ok = pcall(function() setclipboard(full) end)
-                if ok then copied = true end
-            end
-            if not copied and toclipboard then
-                local ok = pcall(function() toclipboard(full) end)
-                if ok then copied = true end
-            end
-            if not copied and (syn and syn.write_clipboard) then
-                local ok = pcall(function() syn.write_clipboard(full) end)
-                if ok then copied = true end
-            end
+        local clipText = full
+        if #clipText > clipboardCap then
+            clipText = full:sub(1, clipboardCap - 1200)
+                .. "\n\n... [clipboard truncated — " .. #full
+                .. " chars total; full report written to BadgeAnalyzer/reports/] ..."
         end
+        if setclipboard then
+            local ok = pcall(function() setclipboard(clipText) end)
+            if ok then copied = true end
+        end
+        if not copied and toclipboard then
+            local ok = pcall(function() toclipboard(clipText) end)
+            if ok then copied = true end
+        end
+        if not copied and _writeclipboard then
+            local ok = pcall(function() _writeclipboard(clipText) end)
+            if ok then copied = true end
+        end
+        if not copied and (syn and syn.write_clipboard) then
+            local ok = pcall(function() syn.write_clipboard(clipText) end)
+            if not ok then
+                ok = pcall(function() syn.write_clipboard({ clipText }) end)
+            end
+            if ok then copied = true end
+        end
+        local oldCopyText = copyBtn.Text
+        if copied then
+            copyBtn.Text = (#clipText < #full) and "✅ COPIED (TRUNCATED)" or "✅ COPIED"
+        else
+            copyBtn.Text = "❌ COPY FAILED — saved to disk"
+        end
+        task.delay(1.6, function()
+            pcall(function() copyBtn.Text = oldCopyText end)
+        end)
 
         -- always write a copy to disk as fallback.
         -- timestamped so the next scan of the same badge cannot wipe forensics;
@@ -19815,7 +20107,7 @@ local function buildGui()
                 for i = start, #log do
                     local e = log[i]
                     table.insert(out, string.format("   [%s] %s :%s",
-                        e.t or "?", (e.remote or "?"):sub(1, 50), e.method or "?"))
+                        e.t or "?", truncName(e.remote, 50), e.method or "?"))
                     -- v20.11.15: args is a preformatted string; handle table too
                     local argsVal = e.args
                     if type(argsVal) == "table" then
@@ -19827,7 +20119,7 @@ local function buildGui()
                         argsVal = table.concat(parts, " ")
                     end
                     if argsVal and #tostring(argsVal) > 0 then
-                        table.insert(out, "       args: " .. tostring(argsVal):sub(1, 120))
+                        table.insert(out, "       args: " .. truncName(argsVal, 120))
                     end
                 end
                 detailText.Text = table.concat(out, "\n")

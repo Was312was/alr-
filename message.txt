@@ -58,6 +58,8 @@
     v20.21.0: copy button truncation fallback; QIE version header; base64/sign
                dedup; inventory/emote/action correlation; countdown filter;
                limb-touch blacklist; generic-UI-remote filter; context filter
+    v20.21.1: fix loadstring "Out of local registers" — hoist top-level helpers
+               to globals, keep main-chunk locals under the 200 limit
 --]]
 
 local HttpService      = game:GetService("HttpService")
@@ -75,7 +77,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.21.0"
+local ANALYZER_VERSION = "v20.21.1"
 
 -- v20.18.4: generic badge words must not drive matching. "event" alone matched
 -- 60 BreakEvent/DarknessPart props and 10 remotes on the RB Battles badge.
@@ -92,7 +94,7 @@ local WorldScan
 
 -- v20.18.3: require() can yield forever (top-level WaitForChild / loops). never
 -- call it bare on the report path; run it in a thread and abandon it on timeout.
-local function safeRequire(module, timeout)
+function safeRequire(module, timeout)
     if not module then return nil end
     local done, ok, ret = false, false, nil
     task.spawn(function()
@@ -112,7 +114,7 @@ end
 
 -- v20.20.14: BFS descendant walk. GetDescendants() recurses in C and can hit
 -- "C stack overflow" on very deep instance trees (the Timeless crash).
-local function safeDescendants(root, cap, timeLimit)
+function safeDescendants(root, cap, timeLimit)
     local out = {}
     if not root then return out end
     cap = cap or 200000
@@ -136,7 +138,7 @@ local function safeDescendants(root, cap, timeLimit)
     return out
 end
 
-local function truncName(s, n)
+function truncName(s, n)
     s = tostring(s or "?")
     if #s > n then return s:sub(1, n - 1) .. "…" end
     return s
@@ -145,7 +147,7 @@ end
 -- v20.18.2: one workspace snapshot per analysis. DTI/World Zero have enough
 -- instances that 15+ full GetDescendants() walks were the formatting stall.
 local _wsCache, _wsCacheAt, _wsCachePlace = nil, 0, nil
-local function workspaceDescendants()
+function workspaceDescendants()
     local t = os.clock()
     if _wsCache and _wsCachePlace == PlaceId and (t - _wsCacheAt) < 10 then
         return _wsCache
@@ -214,7 +216,7 @@ if not isfolder("BadgeAnalyzer/solutions") then makefolder("BadgeAnalyzer/soluti
 
 -- v18: SUB-PLACE AUTO-HANDOFF — persists NetCorr log across teleports
 local TRANSIT_FILE = "BadgeAnalyzer/transit/netcorr_in_flight.json"
-local function transitSave(logSnapshot, watchedBadges, fromPlaceId, toPlaceId)
+function transitSave(logSnapshot, watchedBadges, fromPlaceId, toPlaceId)
     local payload = {
         fromPlaceId = fromPlaceId,
         toPlaceId = toPlaceId,
@@ -225,7 +227,7 @@ local function transitSave(logSnapshot, watchedBadges, fromPlaceId, toPlaceId)
     local ok, json = pcall(function() return game:GetService("HttpService"):JSONEncode(payload) end)
     if ok and json then pcall(writefile, TRANSIT_FILE, json) end
 end
-local function transitLoad(currentPlaceId)
+function transitLoad(currentPlaceId)
     if not isfile(TRANSIT_FILE) then return nil end
     local data = readfile(TRANSIT_FILE)
     if not data then return nil end
@@ -243,7 +245,7 @@ end
 -- to disk so they survive across sessions. Deep Analyze loads these before
 -- running to surface a "known handshake" at the top of the report.
 -- ============================================================================
-local function corpusPath(badgeId)
+function corpusPath(badgeId)
     return string.format("BadgeAnalyzer/corpus/badge_%d.json", badgeId)
 end
 
@@ -260,7 +262,7 @@ local Diag = {
     rejects = {},      -- {literal, reason, score?, charset_missing?}
 }
 
-local function diagStart(badgeId)
+function diagStart(badgeId)
     Diag.current = {
         version = ANALYZER_VERSION,
         badgeId = badgeId,
@@ -278,7 +280,7 @@ local function diagStart(badgeId)
 end
 
 
-local function diagReject(literal, reason, extra)
+function diagReject(literal, reason, extra)
     if not Diag.current then return end
     local e = { literal = tostring(literal):sub(1, 60), reason = reason }
     if extra then for k, v in pairs(extra) do e[k] = v end end
@@ -289,12 +291,12 @@ local function diagReject(literal, reason, extra)
     end
 end
 
-local function diagNote(txt)
+function diagNote(txt)
     if not Diag.current then return end
     table.insert(Diag.current.notes, tostring(txt):sub(1, 200))
 end
 
-local function diagFlush()
+function diagFlush()
     if not Diag.current then return nil end
     local path = string.format("BadgeAnalyzer/diag/dump_%d_%d.json",
         Diag.current.timestamp, Diag.current.badgeId)
@@ -310,7 +312,7 @@ end
 
 -- winner diff: when a badge pops, correlate winning handshake against the
 -- last diagnostic snapshot to see if it was in the candidate list and where
-local function diagWinner(badgeId, handshake, lastCandidates)
+function diagWinner(badgeId, handshake, lastCandidates)
     local winner = {
         version = ANALYZER_VERSION,
         badgeId = badgeId,
@@ -353,7 +355,7 @@ local function diagWinner(badgeId, handshake, lastCandidates)
     return nil
 end
 
-local function corpusSave(badgeId, placeId, placeName, remotes, sequence, nGrams, states, touches)
+function corpusSave(badgeId, placeId, placeName, remotes, sequence, nGrams, states, touches)
     -- v20.6 FIX #21: append to history for cross-session causality analysis
     local history = {}
     local ok_r, existingData = pcall(readfile, corpusPath(badgeId))
@@ -414,7 +416,7 @@ end
 
 -- v20.6 FIX #21: extract causal chain from multi-session corpus
 -- analyzes which remotes ALWAYS fire before badge-pop vs SOMETIMES vs noise
-local function extractCausalChain(corpusEntry)
+function extractCausalChain(corpusEntry)
     if not corpusEntry or not corpusEntry.history or #corpusEntry.history < 2 then
         return nil  -- need at least 2 sessions to learn patterns
     end
@@ -532,7 +534,7 @@ end
 -- v18: on-startup import — any shareable corpus someone dropped into shared/
 -- gets auto-merged into the live corpus (keeps the fresher timestamp).
 local corpusLoad  -- forward declaration (defined below)
-local function corpusImportShared()
+function corpusImportShared()
     local imported, skipped = 0, 0
     local ok, files = pcall(listfiles, "BadgeAnalyzer/shared")
     if not ok or not files then return 0, 0 end
@@ -585,11 +587,11 @@ local _importedAtStart, _skippedAtStart = corpusImportShared()
 -- ============================================================================
 local HttpService = game:GetService("HttpService")
 
-local function gcCachePath(badgeId, placeId)
+function gcCachePath(badgeId, placeId)
     return string.format("BadgeAnalyzer/graph_cache/badge_%d_place_%d.json", badgeId, placeId)
 end
 
-local function gcSaveGraph(badgeId, placeId, placeName, scripts, keywords, stats, remotes)
+function gcSaveGraph(badgeId, placeId, placeName, scripts, keywords, stats, remotes)
     local scriptList = {}
     for p in pairs(scripts or {}) do scriptList[#scriptList+1] = p end
     local kwList = {}
@@ -623,7 +625,7 @@ local function gcSaveGraph(badgeId, placeId, placeName, scripts, keywords, stats
     end
 end
 
-local function gcLoadAllForBadge(badgeId, excludePlaceId)
+function gcLoadAllForBadge(badgeId, excludePlaceId)
     -- v20.9.9 FIX #2: merge remote-hits across places
     local merged = { scripts = {}, keywords = {}, remotes = {}, places = {} }
     local ok, files = pcall(listfiles, "BadgeAnalyzer/graph_cache")
@@ -705,7 +707,7 @@ local PROGRESS_EVERY    = 20
 -- tier large  (5k-30k ws, 2k-8k)         → 3× caps
 -- tier massive(>30k ws, >8k)             → 5× caps  (warn: 20-45 sec scan)
 local lastScaleReport = nil
-local function autoScaleCaps()
+function autoScaleCaps()
     -- quick-count: cap probe at 15k so this stays fast
     local wsCount = 0
     local scCount = 0
@@ -789,18 +791,18 @@ PassiveWatcher._chatSeen = {}
 PassiveWatcher._chatSeenN = 0
 PassiveWatcher.MAX_EVENTS = 400
 
-local function _pwPush(list, entry)
+function _pwPush(list, entry)
     table.insert(list, entry)
     if #list > PassiveWatcher.MAX_EVENTS then table.remove(list, 1) end
 end
 
-local function _pwHrpPos()
+function _pwHrpPos()
     local c = LocalPlayer and LocalPlayer.Character
     local hrp = c and c:FindFirstChild("HumanoidRootPart")
     return hrp and hrp.Position or nil
 end
 
-local function _pwHumState()
+function _pwHumState()
     local c = LocalPlayer and LocalPlayer.Character
     local h = c and c:FindFirstChildOfClass("Humanoid")
     if not h then return nil end
@@ -808,14 +810,14 @@ local function _pwHumState()
     return ok and s or nil
 end
 
-local function _pwEquipped()
+function _pwEquipped()
     local c = LocalPlayer and LocalPlayer.Character
     if not c then return nil end
     local tool = c:FindFirstChildOfClass("Tool")
     return tool and tool.Name or nil
 end
 
-local function _pwOutfit()
+function _pwOutfit()
     local c = LocalPlayer and LocalPlayer.Character
     if not c then return nil end
     local shirt = c:FindFirstChildOfClass("Shirt")
@@ -836,14 +838,14 @@ local function _pwOutfit()
     }
 end
 
-local function _pwCameraMode()
+function _pwCameraMode()
     local cam = workspace.CurrentCamera
     if not cam then return nil end
     local ok, fov = pcall(function() return cam.FieldOfView end)
     return { fov = ok and fov or nil, type = tostring(cam.CameraType) }
 end
 
-local function _pwSnapshot()
+function _pwSnapshot()
     local Lighting = game:GetService("Lighting")
     local pos = _pwHrpPos()
     return {
@@ -1012,7 +1014,7 @@ local UI_QUEST_WORDS = {
     "wear","equip","loadout","uniform","outfit","classic gear","full set",
 }
 
-local function _pwUiLooksQuestish(txt)
+function _pwUiLooksQuestish(txt)
     local l = string.lower(txt)
     for _, w in ipairs(UI_QUEST_WORDS) do
         if l:find(w, 1, true) then return true end
@@ -1141,7 +1143,7 @@ local SIGNAL_CLUSTER_QUEST_TOKENS = {
 -- v20.20.6: Morse timing decoder for visual on/off signals (orbs, lights).
 -- short ON = dot, long ON = dash; long OFF = letter gap, very long = word gap.
 -- Emits MORSE_SEQUENCE into the same sequence list the report renders.
-local function _observeVisualForMorse(entry)
+function _observeVisualForMorse(entry)
     if not entry or not entry.path or entry.on == nil then return end
     local path = entry.path
     local now = entry.t
@@ -1197,7 +1199,7 @@ local function _observeVisualForMorse(entry)
     end
 end
 
-local function _signalPush(entry)
+function _signalPush(entry)
     entry.t = entry.t or os.clock()
     entry.ts = os.date("%H:%M:%S")
     table.insert(SignalCluster.events, entry)
@@ -1273,7 +1275,7 @@ end
 -- v20.20.2: GetFullName paths start at a service (Workspace.X); the old
 -- resolver walked game:FindFirstChild("Workspace") and failed silently,
 -- which is why prompts/clicks were found but 0 hooks were installed.
-local function _resolveInstancePath(path)
+function _resolveInstancePath(path)
     local parts = {}
     for s in string.gmatch(path or "", "[^.]+") do table.insert(parts, s) end
     if #parts == 0 then return nil end
@@ -1289,7 +1291,7 @@ end
 
 -- A1: Hook ProximityPrompt.Triggered + ClickDetector.MouseClick on EXISTING
 -- WorldScan inventory. Called with a WorldScan.gather() output.
-local function _hookPrompt(node, path)
+function _hookPrompt(node, path)
     if SignalCluster.hookedPrompts[path] then return 0 end
     local ok, c = pcall(function()
         return node.Triggered:Connect(function()
@@ -1306,7 +1308,7 @@ local function _hookPrompt(node, path)
     return 0
 end
 
-local function _hookClick(node, path)
+function _hookClick(node, path)
     if SignalCluster.hookedClicks[path] then return 0 end
     local ok, c = pcall(function()
         return node.MouseClick:Connect(function(plr)
@@ -1325,7 +1327,7 @@ end
 
 -- v20.20.7: local spatial query used by every periodic scan. Avoids walking
 -- 100k+ workspace descendants in big games (the main crash/freeze risk).
-local function _nearbyParts(radius, maxParts)
+function _nearbyParts(radius, maxParts)
     local c = LocalPlayer and LocalPlayer.Character
     local hrp = c and c:FindFirstChild("HumanoidRootPart")
     if not hrp then return {} end
@@ -2046,7 +2048,7 @@ local PuzzleReader = {}
 
 local CODE_PLACEHOLDER_TOKENS = { "code","pass","input","answer","enter","key","cipher","password","passcode" }
 
-local function _prExtractNum(s)
+function _prExtractNum(s)
     if type(s) ~= "string" then return nil end
     local trim = s:gsub("^%D+", ""):gsub("%D+$", "")
     if #trim >= 1 and #trim <= 12 and trim:match("^%d+$") then
@@ -2055,7 +2057,7 @@ local function _prExtractNum(s)
     return nil
 end
 
-local function _prIsCodePlaceholder(ph)
+function _prIsCodePlaceholder(ph)
     if not ph then return false end
     local p = tostring(ph):lower()
     for _, tok in ipairs(CODE_PLACEHOLDER_TOKENS) do
@@ -3032,7 +3034,7 @@ local B64_ALPHA = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz012345678
 local _b64Idx = {}
 for i = 1, #B64_ALPHA do _b64Idx[B64_ALPHA:sub(i, i)] = i - 1 end
 
-local function _looksPrintable(s)
+function _looksPrintable(s)
     if type(s) ~= "string" or #s == 0 then return false end
     local p = 0
     for i = 1, #s do
@@ -3043,7 +3045,7 @@ local function _looksPrintable(s)
     return (p / #s) >= 0.85
 end
 
-local function _b64Decode(s)
+function _b64Decode(s)
     if type(s) ~= "string" or #s < 4 then return nil end
     s = s:gsub("%s", "")
     if not s:match("^[A-Za-z0-9+/=]+$") then return nil end
@@ -3066,7 +3068,7 @@ local function _b64Decode(s)
     return decoded
 end
 
-local function _rot13(s)
+function _rot13(s)
     return (s:gsub("[%a]", function(c)
         local base = c:match("[a-z]") and 97 or 65
         return string.char(((string.byte(c) - base + 13) % 26) + base)
@@ -3159,13 +3161,13 @@ function ArgDecoder.decodeSource(src)
 end
 
 -- ─────────────────── Causal correlator ───────────────────
-local function _evKey(kind, detail)
+function _evKey(kind, detail)
     local d = tostring(detail or "")
     if #d > 60 then d = d:sub(1, 60) end
     return (kind or "?") .. "|" .. d
 end
 
-local function _pruneCausal()
+function _pruneCausal()
     if #QIE.events < QIE.MAX_EVENTS then return end
     local keep = {}
     for k, rec in pairs(QIE.causal) do
@@ -3339,7 +3341,7 @@ end
 -- ─────────────────── Hypotheses ───────────────────
 local Hypotheses = {}
 
-local function _splitKey(k)
+function _splitKey(k)
     local kind = k:match("^([^|]+)|") or "?"
     local detail = k:match("|(.*)$") or "?"
     return kind, detail
@@ -3772,19 +3774,19 @@ local LUA_RESERVED = {
     ["BadgeService"]=1,["badgeService"]=1,
 }
 
-local function _readScriptSource(s)
+function _readScriptSource(s)
     -- route through safeSource so the bytecode cap + decompile cache + phase
     -- budgets apply (raw decompile here was a fresh World Zero stall)
     return safeSource(s)
 end
 
-local function _lineOf(src, pos)
+function _lineOf(src, pos)
     local line = 1
     for _ in src:sub(1, pos):gmatch("\n") do line = line + 1 end
     return line
 end
 
-local function _snippetAt(src, pos)
+function _snippetAt(src, pos)
     local lineStart = src:sub(1, pos):match(".*\n()") or 1
     local lineEnd = src:find("\n", pos) or (#src + 1)
     return (src:sub(lineStart, lineEnd - 1):gsub("^%s+", "")):sub(1, 180)
@@ -3792,7 +3794,7 @@ end
 
 -- find enclosing `if <cond> then` guarding the call at `pos`. Conservative:
 -- picks the nearest preceding `if` at same brace/scope depth as the call.
-local function _enclosingIf(src, pos)
+function _enclosingIf(src, pos)
     local before = src:sub(1, pos)
     local guard
     local p = 1
@@ -3951,7 +3953,7 @@ local QUESTY_REMOTE = {
     "progress","reward","hidden","solve","trigger","activate",
 }
 
-local function _containsAny(nameLower, list)
+function _containsAny(nameLower, list)
     for _, w in ipairs(list) do
         if nameLower:find(w, 1, true) then return w end
     end
@@ -3960,7 +3962,7 @@ end
 
 -- v20.18.9: "Request" contains "quest"; chat/system remotes should never match.
 -- allow CamelCase boundaries (SubmitQuest) but reject mid-word lowercase hits.
-local function _containsRemoteWord(origName, list)
+function _containsRemoteWord(origName, list)
     local low = tostring(origName):lower()
     for _, w in ipairs(list) do
         local pos = 1
@@ -4163,7 +4165,7 @@ local GENERIC_UI_REMOTES = {
     "favoritebadge", "badgeannouncement", "sendmessage", "chat",
     "notification", "announcement", "toast", "popup",
 }
-local function _isGenericUiRemote(path)
+function _isGenericUiRemote(path)
     local p = tostring(path or ""):lower()
     for _, s in ipairs(GENERIC_UI_REMOTES) do
         if p:find(s, 1, true) then return true end
@@ -4275,14 +4277,14 @@ local GENERIC_BADGE_NAMES = {
     ["mystery badge"] = true, ["easter egg"] = true,
 }
 
-local function _isGenericBadgeName(name)
+function _isGenericBadgeName(name)
     if not name or #name == 0 then return true end
     local n = tostring(name):lower():gsub("^%s+", ""):gsub("%s+$", "")
     return GENERIC_BADGE_NAMES[n] or false
 end
 
 -- Split identifier into word-tokens by snake_case / camelCase / dots.
-local function _tokenize(id, out)
+function _tokenize(id, out)
     if not id then return end
     local spaced = tostring(id):gsub("[%.%-_]", " "):gsub("(%u)", " %1"):lower()
     for w in spaced:gmatch("[%a][%a]+") do
@@ -4363,7 +4365,7 @@ QuestGraph.scripts = {}
 QuestGraph.built = false
 QuestGraph.placeId = 0
 
-local function _enclosingFunc(src, pos)
+function _enclosingFunc(src, pos)
     local before = src:sub(1, pos)
     local last
     local p = 1
@@ -4378,7 +4380,7 @@ local function _enclosingFunc(src, pos)
     return last and last.name
 end
 
-local function _qgExtract(script)
+function _qgExtract(script)
     local ok_src, src = pcall(_readScriptSource, script)
     if not ok_src or type(src) ~= "string" or #src < 20 then return nil end
     local ok_path, path = pcall(function() return script:GetFullName() end)
@@ -4639,7 +4641,7 @@ local DORMANT_CONTEXT = {
     quest = true, secret = true, badge = true, reward = true,
     door = true, trigger = true, event = true, stage = true, dev = true,
 }
-local function _dormantWords(name)
+function _dormantWords(name)
     local words = {}
     local spaced = tostring(name):gsub("([a-z0-9])([A-Z])", "%1 %2"):gsub("[_%-%.]", " ")
     for w in spaced:gmatch("[%a]+") do words[w:lower()] = true end
@@ -4804,7 +4806,7 @@ end
 -- ═════════════════════════════════════════════════════════════════════════════
 local DeepGC = {}
 
-local function _isCodeLike(s)
+function _isCodeLike(s)
     if type(s) ~= "string" or #s < 4 or #s > 80 then return false end
     -- all-caps-digits-dashes code
     if s:match("^[A-Z0-9_%-%.]+$") and s:find("%d") then return true end
@@ -4985,7 +4987,7 @@ BadgeOracle._auditCache = false
 BadgeOracle._auditAt = 0
 BadgeOracle._auditPlace = 0
 
-local function _oracleGet(url)
+function _oracleGet(url)
     local hreq = http_req
     if not hreq then return nil end
     local ok, resp = pcall(hreq, { Url = url, Method = "GET" })
@@ -5057,7 +5059,7 @@ ReplicationWatchdog.conns = {}
 ReplicationWatchdog.log = {}
 ReplicationWatchdog.MAX_LOG = 600
 
-local function _rwPush(entry)
+function _rwPush(entry)
     entry.clock = os.clock()
     entry.t = os.date("%H:%M:%S")
     table.insert(ReplicationWatchdog.log, entry)
@@ -5312,7 +5314,7 @@ function ServerProber.enumerateGetters()
     return out
 end
 
-local function _serialise(v, depth)
+function _serialise(v, depth)
     depth = depth or 0
     if depth > 3 then return "<deep>" end
     local t = typeof(v)
@@ -5413,7 +5415,7 @@ local _NON_CODE_IDENT = {
     ["workspace"] = true, ["replicatedstorage"] = true,
 }
 
-local function _codeShape(s)
+function _codeShape(s)
     if type(s) ~= "string" then return nil end
     local trim = s:gsub("^%s+",""):gsub("%s+$","")
     if #trim < 2 or #trim > 120 then return nil end
@@ -5441,7 +5443,7 @@ local function _codeShape(s)
     return nil
 end
 
-local function _isHintProp(inst)
+function _isHintProp(inst)
     local ok, n = pcall(function() return inst.Name end)
     if not ok then return false end
     local lc = n:lower()
@@ -5453,7 +5455,7 @@ end
 
 -- v20.18.8: global leaderboards, donation boards and player-name labels are
 -- player data, not dev codes. their numbers were ranking as top passcodes.
-local function _isUiNoisePath(p)
+function _isUiNoisePath(p)
     p = tostring(p or ""):lower()
     return p:find("leaderboard", 1, true) ~= nil
         or p:find("scrollingframe", 1, true) ~= nil
@@ -5464,7 +5466,7 @@ local function _isUiNoisePath(p)
         or p:find("live_donation", 1, true) ~= nil
 end
 
-local function _gatherGuiText(gui, acc, parentPath)
+function _gatherGuiText(gui, acc, parentPath)
     if _isUiNoisePath(gui:GetFullName()) then return end
     local ok_descs, descs = pcall(function() return gui:GetDescendants() end)
     if not ok_descs then return end
@@ -6312,7 +6314,7 @@ end
 -- ═════════════════════════════════════════════════════════════════════════════
 
 -- translate an assignment snippet into human-readable "do this to set it"
-local function _describeAssignment(ident, hit)
+function _describeAssignment(ident, hit)
     local s = tostring(hit.snippet or "")
     local kind = hit.kind
     local sLower = s:lower()
@@ -6973,7 +6975,7 @@ local function fetchBadgeInfo(badgeId)
 end
 
 -- stub for when the api won't give us anything but user wants to analyze the id anyway
-local function stubBadge(badgeId)
+function stubBadge(badgeId)
     return {
         id = badgeId,
         name = "unknown badge " .. badgeId,
@@ -6989,7 +6991,7 @@ end
 -- per-ID verification (no batch endpoint exists). Cached, rate-limited, and
 -- bounded; aborts early if the API starts refusing everything.
 local BADGE_FETCH_DELAY = 0.09
-local function fetchBadgesBatch(ids, opts)
+function fetchBadgesBatch(ids, opts)
     opts = opts or {}
     local out, seen = {}, {}
     local maxN = opts.max or 300
@@ -7020,7 +7022,7 @@ end
 
 -- badge IDs are issued sequentially, so a hidden badge from this universe is
 -- usually a few IDs away from a known one. returns unseen neighbor ids.
-local function collectNeighborIds(badges, radius, cap, knownIds)
+function collectNeighborIds(badges, radius, cap, knownIds)
     local ids, seen = {}, {}
     radius = radius or 6
     local function add(id)
@@ -7068,7 +7070,7 @@ local function fetchUserBadgesForUniverse(userId, universeId, maxPages)
     return out
 end
 
-local function probeNeighborhood(seedId, radius, onlyUniverse)
+function probeNeighborhood(seedId, radius, onlyUniverse)
     radius = math.clamp(radius or 20, 1, 100)
     local ids = {}
     for offset = -radius, radius do
@@ -7204,7 +7206,7 @@ local BADGE_KEYWORDS = {
     "badges", "AwardBadge", "UserHasBadge", "BadgeService",
 }
 
-local function discoverFromScripts(scripts, progress, cancelled)
+function discoverFromScripts(scripts, progress, cancelled)
     local ids = {}
     local sources = {}  -- [id] = { "script:path", ... }
     local function record(id, where)
@@ -7280,7 +7282,7 @@ local function discoverFromScripts(scripts, progress, cancelled)
     return ids, sources
 end
 
-local function discoverFromInstances(progress, cancelled)
+function discoverFromInstances(progress, cancelled)
     local ids = {}
     local sources = {}
     local function record(id, where)
@@ -7340,7 +7342,7 @@ local function discoverFromInstances(progress, cancelled)
     return ids, sources
 end
 
-local function discoverFromModules(modules, cancelled)
+function discoverFromModules(modules, cancelled)
     -- try to require each loaded module in a sandboxed pcall, walk the returned table for badge-shaped numbers
     local ids = {}
     local sources = {}
@@ -7435,7 +7437,7 @@ local function tokenize(text)
     return tokens
 end
 
-local function extractCondition(src, pos)
+function extractCondition(src, pos)
     -- v20.20.13: never run ".*" over the whole source. A multi-MB script made
     -- the pattern matcher recurse until "C stack overflow" inside scanSemantic.
     -- Bound the window to 4k chars and walk it with simple patterns.
@@ -7461,7 +7463,7 @@ end
 -- required items (FindFirstChild/WaitForChild), CollectionService tags,
 -- remote string-payloads. no hardcoded keywords.
 -- ========================================================================
-local function traceBadgeContext(badgeId, scripts, cancelled)
+function traceBadgeContext(badgeId, scripts, cancelled)
     local idStr = tostring(badgeId)
     local trace = { items = {}, tags = {}, remotes = {}, locations = {} }
     local seenItems, seenTags, seenRemotes, seenLocs = {}, {}, {}, {}
@@ -7570,7 +7572,7 @@ local function scanScripts(badgeId, scripts, progress, cancelled)
     return hits
 end
 
-local function scanSemantic(tokens, scripts, progress, cancelled)
+function scanSemantic(tokens, scripts, progress, cancelled)
     local trigger_patterns = { "AwardBadge", "UserHasBadge", "BadgeService", "FireServer", "InvokeServer" }
     local hits = {}
     local t0 = os.clock()
@@ -7641,7 +7643,7 @@ local function scanSemantic(tokens, scripts, progress, cancelled)
     return hits
 end
 
-local function scanBadgeGraph(scripts, progress, cancelled)
+function scanBadgeGraph(scripts, progress, cancelled)
     local graph = {}
     local t0 = os.clock()
     local function record(id, where)
@@ -7666,7 +7668,7 @@ local function scanBadgeGraph(scripts, progress, cancelled)
     return graph
 end
 
-local function scanClosures(badgeId, progress, cancelled)
+function scanClosures(badgeId, progress, cancelled)
     local hits = {}
     progress(0, 1)
     yield()
@@ -7713,7 +7715,7 @@ local function scanClosures(badgeId, progress, cancelled)
     return hits
 end
 
-local function extractTriggers(badgeId, scripts, progress, cancelled)
+function extractTriggers(badgeId, scripts, progress, cancelled)
     local idStr = tostring(badgeId)
     local triggers = {}
     local t0 = os.clock()
@@ -7769,7 +7771,7 @@ local _CHARACTER_NOISE_TAILS = {
     ["leftankle"]=true, ["rightankle"]=true, ["leftelbow"]=true, ["rightelbow"]=true,
     ["humanoidrootpart"]=true, ["rootjoint"]=true, ["waist"]=true, ["neck"]=true,
 }
-local function _isCharacterNoise(fullPath)
+function _isCharacterNoise(fullPath)
     local lp = fullPath:lower()
     -- any explicit noise pattern
     for _, pat in ipairs(_CHARACTER_NOISE_PATTERNS) do
@@ -7810,7 +7812,7 @@ local _ZONE_NAME_PATTERNS = {
     { tag = "OUTDOOR",    patterns = { "forest", "woods", "beach", "shore", "mountain", "cave" } },
     { tag = "EXIT",       patterns = { "exit", "escape", "finish", "endzone", "goal" } },
 }
-local function _zoneTagFor(path)
+function _zoneTagFor(path)
     local l = path:lower()
     for _, entry in ipairs(_ZONE_NAME_PATTERNS) do
         for _, p in ipairs(entry.patterns) do
@@ -7819,7 +7821,7 @@ local function _zoneTagFor(path)
     end
     return nil
 end
-local function _altitudeTag(y)
+function _altitudeTag(y)
     if y < -20 then return "SUBTERRANEAN"
     elseif y < 5 then return "GROUND_LEVEL"
     elseif y < 25 then return "UPPER_FLOOR"
@@ -7829,7 +7831,7 @@ end
 
 -- cluster a list of coord-bearing items into zones. input items need {path, pos}.
 -- returns: list of { tag, altitudeTag, center, items, count }
-local function _clusterZones(items)
+function _clusterZones(items)
     local tagged = {}
     for _, it in ipairs(items or {}) do
         if it.pos then
@@ -7866,7 +7868,7 @@ end
 -- enumerates LocalPlayer.Backpack, Character (equipped tool), player attributes,
 -- and leaderstats to tell the operator what quest-state they're ALREADY IN.
 -- universal: every game stores quest progress somewhere in LP-reachable surfaces.
-local function probePlayerInventoryAndState()
+function probePlayerInventoryAndState()
     local out = {
         backpack = {},
         equipped = {},
@@ -7939,7 +7941,7 @@ local _PORTAL_NAME_PATTERNS = {
     "ladder", "ringoffire", "ring_of_fire", "grate", "shaft", "tunnel",
     "stairwell", "elevator",
 }
-local function _isPortalName(nm)
+function _isPortalName(nm)
     if not nm or nm == "" then return nil end
     -- split on non-alphanumerics AND CamelCase boundaries, then match whole
     -- words. this stops "Center" matching "enter" (the 28-false-portal bug).
@@ -7971,7 +7973,7 @@ end
 
 -- scans a script source for a CFrame-mutation pattern that teleports the
 -- player inside the same place. covers all five idioms Roblox devs use.
-local function _hasCFrameTeleportIdiom(src)
+function _hasCFrameTeleportIdiom(src)
     if not src or #src == 0 then return false end
     -- direct CFrame assignment on HumanoidRootPart or Character PrimaryPart
     if src:find("HumanoidRootPart%.CFrame%s*=") then return true, "hrp.CFrame assign" end
@@ -8009,7 +8011,7 @@ local _GENERIC_PART_NAMES = {
 }
 -- v20.11.5 HOLE FILL: vehicle / fuel-pump props are normal gameplay, not quest
 -- anchors. AR2 flooded portals/invisible-items with car seats, mirrors, pumps.
-local function _isVehicleNoise(path)
+function _isVehicleNoise(path)
     local p = (path or ""):lower()
     return p:find(".vehicles.", 1, true) ~= nil
         or p:find("workspace.vehicles", 1, true) ~= nil
@@ -8017,7 +8019,7 @@ local function _isVehicleNoise(path)
         or p:find("interact point", 1, true) ~= nil
 end
 -- v20.11.7: social-space furniture and environment decor are not portals.
-local function _isFurniturePath(path)
+function _isFurniturePath(path)
     local p = (path or ""):lower()
     return p:find(".prop_", 1, true) ~= nil
         or p:find(".fur_", 1, true) ~= nil
@@ -8037,7 +8039,7 @@ local function _isFurniturePath(path)
         or p:find("tunnelbarrier", 1, true) ~= nil
         or p:find(".model.semi.", 1, true) ~= nil
 end
-local function scanInvisibleItems(cancelled)
+function scanInvisibleItems(cancelled)
     local invisibles = {}
     local MAX_SCAN = 20000
     local n = 0
@@ -8151,7 +8153,7 @@ end
 -- hint text — which happens almost exclusively on quest-gated objects
 -- (Berry Avenue 3-item scavenger, Adopt Me secret pets, any ARG-style quest).
 -- rare (3-5% of all prompts in a typical game), distinctive, high signal.
-local function scanBlankPrompts(cancelled)
+function scanBlankPrompts(cancelled)
     local blanks = {}
     local MAX_SCAN = 20000
     local n = 0
@@ -8250,7 +8252,7 @@ local function scanBlankPrompts(cancelled)
     return blanks
 end
 
-local function scanInPlacePortals(scripts, cancelled)
+function scanInPlacePortals(scripts, cancelled)
     local portals = {}
     local seen = {}
     local MAX_SCAN = 20000
@@ -8330,7 +8332,7 @@ end
 -- resolve a world position for ANY instance, not just BaseParts.
 -- Models/Folders (secret walls, passages, stairs) were previously dropped from
 -- the treasure map because they had no .Position. This fixes that hole.
-local function _instancePos(d)
+function _instancePos(d)
     if not d then return nil end
     if d:IsA("BasePart") then return d.Position end
     if d:IsA("Model") then
@@ -8346,7 +8348,7 @@ local function _instancePos(d)
     return nil
 end
 
-local function scanWorkspaceHints(tokens, cancelled)
+function scanWorkspaceHints(tokens, cancelled)
     if #tokens == 0 then return {} end
     local raw = {}
     local n = 0
@@ -8471,7 +8473,7 @@ local function scanWorkspaceHints(tokens, cancelled)
     return hints
 end
 
-local function scanTags(tokens)
+function scanTags(tokens)
     local hits = {}
     local allTags = {}
     pcall(function()
@@ -8500,7 +8502,7 @@ end
 -- finds "type a secret phrase in the search/input box" quest triggers.
 -- runs even when the badge is disabled or has zero client references, because
 -- these quests encode the phrase as a hardcoded string comparison, not a badge id.
-local function scanSearchTriggers(cancelled, scripts)
+function scanSearchTriggers(cancelled, scripts)
     local out = {}
     local seenLit = {}
     local scanned = 0
@@ -8570,7 +8572,7 @@ end
 -- finds sub-place teleport destinations in client scripts, including bare
 -- place IDs, PlaceId comparisons, and GWB-style named sub-places. Runs
 -- automatically during analysis (no UI button).
-local function scanPlaceDestinations(cancelled, scripts)
+function scanPlaceDestinations(cancelled, scripts)
     local out = {}
     local seen = {}
     local scanned = 0
@@ -8620,7 +8622,7 @@ local FRAMEWORK_REMOTE_PATTERNS = {
     "ping", "heartbeat", "keepalive", "diagnostic", "metric", "errorreport",
     "sentry", "datadog", "newrelic", "mixpanel", "segment",
 }
-local function _isFrameworkRemote(path)
+function _isFrameworkRemote(path)
     local p = path:lower()
     for _, pat in ipairs(FRAMEWORK_REMOTE_PATTERNS) do
         if p:find(pat, 1, true) then return true end
@@ -8649,7 +8651,7 @@ local KNOWN_QUEST_PATTERNS = {
     -- generic high-signal
     "questremote", "questservice",
 }
-local function _knownQuestPatternMatch(name)
+function _knownQuestPatternMatch(name)
     local lower = name:lower()
     for _, pat in ipairs(KNOWN_QUEST_PATTERNS) do
         if lower:find(pat, 1, true) then return pat end
@@ -8774,7 +8776,7 @@ local function inspectTeleportData()
     return data
 end
 
-local function scanLeaderstats(tokens)
+function scanLeaderstats(tokens)
     local hits = {}
     local ls = LocalPlayer:FindFirstChild("leaderstats")
     if not ls then return hits end
@@ -8792,7 +8794,7 @@ end
 
 local liveLog, watchedIds, hookInstalled = {}, {}, false
 
-local function installHook()
+function installHook()
     if hookInstalled or not hookmetamethod then return end
     -- v20.11.9: NetCorr already owns the __namecall hook and mirrors watched ids.
     -- installing a second hook here can REPLACE NetCorr's on executors that
@@ -8832,7 +8834,7 @@ local function installHook()
     hookInstalled = true
 end
 
-local function destroyExisting()
+function destroyExisting()
     for _, parent in ipairs({ CoreGui, LocalPlayer:FindFirstChild("PlayerGui") }) do
         if parent then
             local old = parent:FindFirstChild("BadgeAnalyzer")

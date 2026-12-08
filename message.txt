@@ -67,6 +67,8 @@
                probes, faster BFS, fewer watchdog/passive connections
     v20.23.0: clear stale logs/scripts on PlaceId change; copy header dedupe +
                debounce; UI placeholder filter; body/directional stop words
+    v20.23.1: exclude player/NPC character models from invisible items; drop
+               Ping/FPS/memory VALUE_CHG noise
 --]]
 
 local HttpService      = game:GetService("HttpService")
@@ -85,7 +87,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.23.0"
+local ANALYZER_VERSION = "v20.23.1"
 
 -- v20.18.4: generic badge words must not drive matching. "event" alone matched
 -- 60 BreakEvent/DarknessPart props and 10 remotes on the RB Battles badge.
@@ -2475,6 +2477,11 @@ function PassiveWatcher.start()
             if d:IsA("IntValue") or d:IsA("StringValue") or d:IsA("BoolValue") or d:IsA("NumberValue") then
                 local ok, vc = pcall(function()
                     return d:GetPropertyChangedSignal("Value"):Connect(function()
+                        local nl = tostring(d.Name):lower()
+                        if nl:find("ping", 1, true) or nl:find("fps", 1, true)
+                           or nl:find("frame", 1, true) or nl:find("memory", 1, true)
+                           or nl:find("network", 1, true) or nl:find("latency", 1, true)
+                           or nl:find("bandwidth", 1, true) then return end
                         local v = tostring(d.Value):sub(1, 60)
                         if NetCorr and NetCorr.flagStateAnchor then
                             NetCorr.flagStateAnchor("VALUE_CHG",
@@ -8169,8 +8176,14 @@ function scanInvisibleItems(cancelled)
                 or fullLower:find(".goldenchest.base.", 1, true) ~= nil
                 or fullLower:find(".goldenchest.cap.", 1, true) ~= nil
                 or nm == "water"
+            local mo = d:FindFirstAncestorOfClass("Model")
+            local isCharModel = false
+            if mo then
+                local plr = game:GetService("Players"):GetPlayerFromCharacter(mo)
+                isCharModel = plr ~= nil or mo:FindFirstChildOfClass("Humanoid") ~= nil
+            end
             if not isDollar and not engineNoise and not absurd and not isDebris
-               and not isMapNoise
+               and not isMapNoise and not isCharModel
                and not _isVehicleNoise(d:GetFullName())
                and not RIG_PART_NAMES[nm]
                and not _GENERIC_PART_NAMES[nm] and #nm > 2 then

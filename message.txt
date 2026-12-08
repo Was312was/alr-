@@ -65,6 +65,8 @@
     v20.21.3: drop UI re-entrancy / AbsoluteSizeChanged / Enum.KeyCode log spam
     v20.22.0: perf pass — cached WorldScan/WorldHintScanner/auto-scale, reusable
                probes, faster BFS, fewer watchdog/passive connections
+    v20.23.0: clear stale logs/scripts on PlaceId change; copy header dedupe +
+               debounce; UI placeholder filter; body/directional stop words
 --]]
 
 local HttpService      = game:GetService("HttpService")
@@ -83,7 +85,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.22.0"
+local ANALYZER_VERSION = "v20.23.0"
 
 -- v20.18.4: generic badge words must not drive matching. "event" alone matched
 -- 60 BreakEvent/DarknessPart props and 10 remotes on the RB Battles badge.
@@ -2511,6 +2513,11 @@ function PassiveWatcher.start()
         local uiCoalesce = {}
         local uiHooks = 0
         local UI_HOOK_MAX = 250
+        local function _isPlaceholderUi(txt)
+            local l = tostring(txt or ""):lower():gsub("%s+$", "")
+            return l == "no-name" or l == "no-desc" or l == "nil"
+                or l == "null" or l == "n/a" or l == "none"
+        end
         local function _isCountdown(txt)
             local low = tostring(txt or ""):lower()
             return low:match("%d+:%d+:%d+") ~= nil
@@ -2522,7 +2529,7 @@ function PassiveWatcher.start()
                 or low:find("closes in", 1, true) ~= nil
         end
         local function _emitUiText(d, txt)
-            if #txt < 2 or _isCountdown(txt) then return end
+            if #txt < 2 or _isCountdown(txt) or _isPlaceholderUi(txt) then return end
             _pwPush(PassiveWatcher.uiTextChanges, {
                 where = d:GetFullName(), text = txt,
                 clock = os.clock(), t = os.date("%H:%M:%S"),
@@ -2538,7 +2545,7 @@ function PassiveWatcher.start()
                 local ok, tc = pcall(function()
                     return d:GetPropertyChangedSignal("Text"):Connect(function()
                         local txt = tostring(d.Text or ""):sub(1, 160)
-                        if _isCountdown(txt) then return end
+                        if _isCountdown(txt) or _isPlaceholderUi(txt) then return end
                         local now = os.clock()
                         local e = uiCoalesce[key]
                         if e then
@@ -4234,6 +4241,11 @@ local R_STOP_WORDS = {
     ["have"]=1,["has"]=1,["be"]=1,["been"]=1,["badge"]=1,["secret"]=1,
     ["get"]=1,["earn"]=1,["complete"]=1,["quest"]=1,["roblox"]=1,
     ["player"]=1,["players"]=1,["game"]=1,["will"]=1,["can"]=1,
+    -- v20.23: R15/R6 rig + directional words skew relevance ("Right?")
+    ["right"]=1,["left"]=1,["arm"]=1,["arms"]=1,["leg"]=1,["legs"]=1,
+    ["head"]=1,["torso"]=1,["humanoid"]=1,["root"]=1,["hand"]=1,
+    ["hands"]=1,["foot"]=1,["feet"]=1,["upper"]=1,["lower"]=1,
+    ["shoulder"]=1,["neck"]=1,["hip"]=1,["hips"]=1,
 }
 
 function BadgeRelevance.isNoise(text)
@@ -9233,6 +9245,7 @@ local function buildGui()
     local placesBtn  = makeAction("sub-places", 90, C.panel3)
     local graphBtn   = makeAction("badge graph", 90, C.panel3)
     local copyBtn    = makeAction("📋 COPY ALL LOG", 140, C.accent)
+    local copyBusy = false
     local moreBtn    = makeAction("⋯ MORE", 70, C.panel3)
 
     -- OVERFLOW ROW (hidden behind MORE toggle) · kept minimal on purpose
@@ -16919,6 +16932,35 @@ local function buildGui()
     local function runAnalysis(b)
         if analysisRunning then return end
         analysisRunning = true
+        -- v20.23: clear previous-place telemetry/scripts on teleport
+        if _G._BA_REPORT_PLACE ~= PlaceId then
+            _G._BA_REPORT_PLACE = PlaceId
+            cachedScripts = nil
+            pcall(function()
+                if PassiveWatcher then
+                    PassiveWatcher.ring = {}
+                    PassiveWatcher.backpackAdds = {}
+                    PassiveWatcher.uiTextChanges = {}
+                    PassiveWatcher.regionDwell = {}
+                    PassiveWatcher._regionNotified = {}
+                    PassiveWatcher.seatLog = {}
+                    PassiveWatcher.currentSeat = nil
+                end
+                if NetCorr then
+                    NetCorr.log = {}
+                    NetCorr.badgeHandshakes = {}
+                    NetCorr.remoteSchemas = {}
+                end
+                if QIE then QIE.events = {} end
+                local sc = _G._BA_SignalCluster
+                if sc then
+                    sc.events = {}
+                    sc.sequences = {}
+                    sc.morseState = {}
+                    sc.morse = nil
+                end
+            end)
+        end
         crashOut = nil
         cancelFlag = false
         cancelBtn.Visible = true
@@ -19707,6 +19749,8 @@ local function buildGui()
     end)
 
     copyBtn.MouseButton1Click:Connect(function()
+        if copyBusy then return end
+        copyBusy = true
         -- build complete dump: detail-text + live log (if any) + badge meta
         local out = {}
         if selected then
@@ -19717,7 +19761,17 @@ local function buildGui()
             table.insert(out, "")
         end
         table.insert(out, "--- DETAIL PANEL ---")
-        table.insert(out, detailText.Text or "(empty)")
+        local detail = tostring(detailText.Text or "")
+        for _ = 1, 4 do
+            local before = detail
+            detail = detail:gsub("^%s*=== BADGE [^\n]*\n", "", 1)
+            detail = detail:gsub("^desc: [^\n]*\n", "", 1)
+            detail = detail:gsub("^awarded: [^\n]*\n", "", 1)
+            detail = detail:gsub("^universe: [^\n]*\n", "", 1)
+            detail = detail:gsub("^%-%-%- DETAIL PANEL %-%-%-\n", "", 1)
+            if detail == before then break end
+        end
+        table.insert(out, detail ~= "" and detail or "(empty)")
 
         if selected and liveLog[selected.id] then
             local log = liveLog[selected.id]
@@ -19799,9 +19853,10 @@ local function buildGui()
         end
         detailText.Text = display
             .. string.format("\n\n[📋 %s · %d chars · fallback file: %s]",
-                copied and "COPIED TO CLIPBOARD"
-                    or (#full > clipboardCap and "clipboard skipped (too large)" or "clipboard unavailable"),
+                copied and ((#clipText < #full) and "COPIED TO CLIPBOARD (TRUNCATED)" or "COPIED TO CLIPBOARD")
+                    or "clipboard unavailable (fallback file only)",
                 #full, path)
+        copyBusy = false
         analysisRunning = false
         cancelFlag = false
         cancelBtn.Visible = false

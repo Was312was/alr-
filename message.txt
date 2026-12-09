@@ -69,6 +69,19 @@
                debounce; UI placeholder filter; body/directional stop words
     v20.23.1: exclude player/NPC character models from invisible items; drop
                Ping/FPS/memory VALUE_CHG noise
+    v20.24.0: WORLD TEXT EXTRACTOR — every rendered string on a world surface
+               (TextLabel/TextButton/TextBox) with the world position of the
+               part it is drawn on, deduped by text. SurfaceGui/BillboardGui
+               text is captured regardless of code-shape, so emoji/rebus signs
+               and riddle lines appear in 🪧 WORLD TEXT SIGNS with coords.
+    v20.24.1: NAME-LINKED REMOTES — remotes under Network/Remotes/Events that
+               share a distinctive word with an observed interaction surface
+               (GreyDot ↔ SignalPickUpDot) now list as unfired leads, even when
+               the badge name/desc has no matching token.
+    v20.24.2: prerequisite corroboration — a UserHasBadgeAsync(X) found in any
+               script no longer marks X as a hard prerequisite. It is REQUIRED
+               only when that script also mentions this badge's id; otherwise it
+               is shown as a shared/global gate (doors checking their own badge).
 --]]
 
 local HttpService      = game:GetService("HttpService")
@@ -87,7 +100,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.23.1"
+local ANALYZER_VERSION = "v20.24.2"
 
 -- v20.18.4: generic badge words must not drive matching. "event" alone matched
 -- 60 BreakEvent/DarknessPart props and 10 remotes on the RB Battles badge.
@@ -5534,6 +5547,66 @@ function _isUiNoisePath(p)
         or p:find("live_donation", 1, true) ~= nil
 end
 
+-- v20.24.0: WORLD TEXT EXTRACTOR -------------------------------------------
+-- Reads every rendered string on a world surface and the world position of
+-- the part it is drawn on. Unlike gui-text (which only keeps code-shaped
+-- strings) this keeps ANY text, so emoji/rebus signs, riddles and single
+-- letters show up with coordinates. Read-only; no instance is modified.
+-- (globals, not locals — main-chunk local registers are near the 200 limit)
+WORLD_TEXT_MAX = 200
+WORLD_TEXT_MAX_LEN = 160
+
+-- Walk parents until a BasePart (or a Gui's Adornee) supplies a position.
+function _guiWorldPos(gui)
+    local node, depth = gui, 0
+    while node and depth < 16 do
+        local okPart, part = pcall(function()
+            if node:IsA("BasePart") then return node end
+            return nil
+        end)
+        if okPart and part then
+            local okPos, p = pcall(function() return part.Position end)
+            if okPos and p then return p end
+        end
+        local okAdorn, adorn = pcall(function()
+            if node:IsA("BillboardGui") or node:IsA("SurfaceGui") then
+                return node.Adornee
+            end
+            return nil
+        end)
+        if okAdorn and adorn then
+            local okPos, p = pcall(function()
+                if adorn:IsA("BasePart") then return adorn.Position end
+                if adorn:IsA("Attachment") then return adorn.WorldPosition end
+                return nil
+            end)
+            if okPos and p then return p end
+        end
+        node = node.Parent
+        depth = depth + 1
+    end
+    return nil
+end
+
+-- Drops UI chrome / player data so sign text stays readable.
+function _isWorldTextNoise(txt, where)
+    if type(txt) ~= "string" then return true end
+    local t = txt:gsub("^%s+", ""):gsub("%s+$", "")
+    if #t < 1 or #t > WORLD_TEXT_MAX_LEN then return true end
+    local w = tostring(where or ""):lower()
+    if _isUiNoisePath(w) then return true end
+    if w:find("nametag", 1, true) or w:find("name tag", 1, true)
+       or w:find("overhead", 1, true) or w:find("healthbar", 1, true)
+       or w:find("statusbar", 1, true) then return true end
+    -- countdown / clock placeholders
+    if t:match("^%d+:%d%d$") or t:match("^%d+:%d%d:%d%d$") then return true end
+    if t:match("^[%-%s:]+$") then return true end
+    local low = t:lower()
+    if low == "no name" or low == "no desc" or low == "loading..."
+       or low == "..." then return true end
+    return false
+end
+
 function _gatherGuiText(gui, acc, parentPath)
     if _isUiNoisePath(gui:GetFullName()) then return end
     local ok_descs, descs = pcall(function() return gui:GetDescendants() end)
@@ -5568,6 +5641,12 @@ function WorldHintScanner.scan(opts)
     local hints = {}
     local seen = {}
     local t0 = os.clock()
+    -- v20.24.0: raw world-text store. keyed by normalised text so identical
+    -- signs collapse into one entry with a count. attached to `hints` by
+    -- reference, so budget/early returns still carry it.
+    local worldTexts = {}
+    local worldTextOrder = {}
+    hints.worldTexts = worldTextOrder
     local function push(entry)
         local nameKey = tostring(entry.name or entry.text or entry.value or "")
         local key = (entry.kind or "") .. "|" .. (entry.where or "") .. "|" .. nameKey
@@ -5710,6 +5789,33 @@ function WorldHintScanner.scan(opts)
                             kind = "asset-ref", class = cls, name = d.Name,
                             assetId = id, where = d:GetFullName(),
                         })
+                    end
+                end
+
+                -- (A3) v20.24.0: RAW WORLD TEXT — every rendered string with
+                -- the position of the part it sits on (emoji/rebus signs too).
+                if d:IsA("TextLabel") or d:IsA("TextButton") or d:IsA("TextBox") then
+                    local okT, txt = pcall(function() return d.Text end)
+                    if okT and type(txt) == "string" then
+                        local fullPath = d:GetFullName()
+                        if not _isWorldTextNoise(txt, fullPath) then
+                            local norm = txt:gsub("^%s+", ""):gsub("%s+$", "")
+                            local rec = worldTexts[norm]
+                            if rec then
+                                rec.count = rec.count + 1
+                            elseif #worldTextOrder < WORLD_TEXT_MAX then
+                                rec = {
+                                    text = norm,
+                                    pos = _guiWorldPos(d),
+                                    where = fullPath,
+                                    shape = _codeShape(norm),
+                                    class = cls,
+                                    count = 1,
+                                }
+                                worldTexts[norm] = rec
+                                table.insert(worldTextOrder, rec)
+                            end
+                        end
                     end
                 end
 
@@ -10102,42 +10208,41 @@ local function buildGui()
     -- ========================================================================
     local function scanBadgePrerequisites(scripts, currentBadgeId, cancelled)
         local hits = {}
+        local curIdStr = tostring(currentBadgeId or "")
         for i, s in ipairs(scripts) do
             if cancelled and cancelled() then return hits end
             if i % 30 == 0 then yield() end
             local src = safeSource(s)
             if src then
-                -- UserHasBadgeAsync(player, 12345) or :UserHasBadgeAsync(player, 12345)
-                for badgeId in src:gmatch("UserHasBadgeAsync%s*%([^,%)]+,%s*(%d%d%d%d%d%d%d+)") do
-                    local id = tonumber(badgeId)
+                -- v20.24.2: a UserHasBadgeAsync(X) found anywhere is NOT proof
+                -- that X gates THIS badge. only treat it as a real prerequisite
+                -- when the same script also mentions this badge's id (i.e. the
+                -- check sits in this badge's own award/quest path). otherwise it
+                -- is a shared/global gate (e.g. a door that checks its own badge).
+                local fileMentionsCurrent = (#curIdStr > 0
+                    and src:find(curIdStr, 1, true) ~= nil)
+                local function addHit(id, pattern)
                     if id and id ~= currentBadgeId then
                         table.insert(hits, {
                             badgeId = id, script = s:GetFullName(),
-                            pattern = "UserHasBadgeAsync",
+                            pattern = pattern, strong = fileMentionsCurrent,
                         })
                     end
+                end
+                -- UserHasBadgeAsync(player, 12345) or :UserHasBadgeAsync(player, 12345)
+                for badgeId in src:gmatch("UserHasBadgeAsync%s*%([^,%)]+,%s*(%d%d%d%d%d%d%d+)") do
+                    addHit(tonumber(badgeId), "UserHasBadgeAsync")
                 end
                 -- CheckUserBadges({12345, 67890})
                 for inner in src:gmatch("CheckUserBadges[^%(]*%(%s*[^,]*,%s*{([^}]+)}") do
                     for badgeId in inner:gmatch("(%d%d%d%d%d%d%d+)") do
-                        local id = tonumber(badgeId)
-                        if id and id ~= currentBadgeId then
-                            table.insert(hits, {
-                                badgeId = id, script = s:GetFullName(),
-                                pattern = "CheckUserBadges",
-                            })
-                        end
+                        addHit(tonumber(badgeId), "CheckUserBadges")
                     end
                 end
                 -- requires = { badgeId = 12345 } config pattern
                 for id in src:gmatch("require[dD]?[%w_]*%s*=%s*{[^}]-badgeId%s*=%s*(%d+)") do
                     local n = tonumber(id)
-                    if n and n ~= currentBadgeId and n > 1e7 then
-                        table.insert(hits, {
-                            badgeId = n, script = s:GetFullName(),
-                            pattern = "requires-config",
-                        })
-                    end
+                    if n and n > 1e7 then addHit(n, "requires-config") end
                 end
             end
         end
@@ -16745,6 +16850,79 @@ local function buildGui()
                 push("        remotes: " .. table.concat(c.remotes, ", "):sub(1, 75))
             end
         end
+        -- v20.24.1: NAME-LINKED REMOTE DISCOVERY — remotes under the game's
+        -- Network/Remotes/Events folders that share a distinctive word with an
+        -- observed interaction surface (e.g. GreyDot ↔ SignalPickUpDot), even
+        -- when the badge has no matching token. Unfired + unverified by design.
+        ;(function()
+            local RS = game:GetService("ReplicatedStorage")
+            local STOP = {
+                part = true, parts = true, interact = true, interactable = true,
+                clickable = true, region = true, model = true, folder = true,
+                button = true, door = true, gate = true, object = true,
+                remote = true, event = true, network = true, signal = true,
+                player = true, humanoid = true, character = true, handle = true,
+                base = true, mesh = true, union = true, toplevel = true,
+            }
+            local function _tokens(name)
+                local spaced = tostring(name or ""):gsub("(%l)(%u)", "%1 %2")
+                local set = {}
+                for tok in spaced:gmatch("[%a]+") do
+                    tok = tok:lower()
+                    if #tok >= 3 then set[tok] = true end
+                end
+                return set
+            end
+            local want = {}
+            for _, c in ipairs(cands) do
+                for tok in pairs(_tokens(c.name)) do
+                    if not STOP[tok] then want[tok] = true end
+                end
+            end
+            local roots = {}
+            for _, f in ipairs(RS:GetChildren()) do
+                local n = f.Name:lower()
+                if n == "network" or n == "remotes" or n == "events"
+                   or n == "signals" or n == "remoteevents" or n == "net" then
+                    roots[#roots + 1] = f
+                end
+            end
+            local links, seenLink = {}, {}
+            local tLink = os.clock()
+            for _, f in ipairs(roots) do
+                for _, d in ipairs(f:GetDescendants()) do
+                    if (os.clock() - tLink) > 1.5 then break end
+                    if d:IsA("RemoteEvent") or d:IsA("RemoteFunction")
+                       or d:IsA("UnreliableRemoteEvent") then
+                        local path = d:GetFullName()
+                        if not seenLink[path] then
+                            local shared = {}
+                            for tok in pairs(_tokens(d.Name)) do
+                                if want[tok] then shared[#shared + 1] = tok end
+                            end
+                            if #shared > 0 then
+                                seenLink[path] = true
+                                table.sort(shared)
+                                links[#links + 1] = {
+                                    path = path, cls = d.ClassName,
+                                    shared = table.concat(shared, ","),
+                                }
+                            end
+                        end
+                    end
+                end
+                if #links >= 16 then break end
+            end
+            if #links > 0 then
+                push("▶ A2 · NAME-LINKED REMOTES (unfired · unverified leads)")
+                for i, l in ipairs(links) do
+                    push(string.format("   [%d] %s  (%s)  ← shares %q with an interaction surface",
+                        i, tostring(l.path):sub(1, 62), l.cls, l.shared))
+                end
+                push("   ↑ candidates, not a route. Net-Correlate while interacting to confirm.")
+                push("")
+            end
+        end)()
         push("")
         local bound = 0
         for _, c in ipairs(cands) do
@@ -17103,6 +17281,18 @@ local function buildGui()
         -- new 2026 features
         setProgress(0.90, "phase 8/14: prerequisite badge gates")
         local prereqHits = scanBadgePrerequisites(cachedScripts, b.id, cancelled)
+        -- v20.24.2: unique count of CORROBORATED prerequisites (script also
+        -- mentions this badge). shared/global gates are counted separately.
+        local prereqStrong = 0
+        do
+            local seenP = {}
+            for _, h in ipairs(prereqHits) do
+                if h.strong and not seenP[h.badgeId] then
+                    seenP[h.badgeId] = true
+                    prereqStrong = prereqStrong + 1
+                end
+            end
+        end
 
         setProgress(0.92, "phase 9/14: anti-cheat hints")
         local acHits = scanAntiCheatHints(cachedScripts, cancelled)
@@ -17455,19 +17645,47 @@ local function buildGui()
         end
 
         -- ╔════ NEW: PREREQUISITE GATES ════╗
-        if #prereqHits > 0 then
+        -- v20.24.2: only corroborated gates are called REQUIRED; shared-script
+        -- gates are listed separately so a door's own badge check is not
+        -- reported as a hard prerequisite for every other badge in the game.
+        local strongPre, weakPre = {}, {}
+        do
+            local seenS, seenW = {}, {}
+            for _, h in ipairs(prereqHits) do
+                if h.strong then
+                    if not seenS[h.badgeId] then
+                        seenS[h.badgeId] = true
+                        table.insert(strongPre, h)
+                    end
+                else
+                    if not seenW[h.badgeId] then
+                        seenW[h.badgeId] = true
+                        table.insert(weakPre, h)
+                    end
+                end
+            end
+        end
+        if #strongPre > 0 then
             push("╔══════════════════════════════════════════════╗")
             push("║  ⛔ PREREQUISITE BADGES REQUIRED              ║")
             push("╚══════════════════════════════════════════════╝")
-            local seen = {}
-            for _, h in ipairs(prereqHits) do
-                if not seen[h.badgeId] then
-                    seen[h.badgeId] = true
-                    push(string.format("   • Badge %d  [%s]  @ %s",
-                        h.badgeId, h.pattern, (h.script or ""):sub(1, 55)))
-                end
+            for _, h in ipairs(strongPre) do
+                push(string.format("   • Badge %d  [%s]  @ %s",
+                    h.badgeId, h.pattern, (h.script or ""):sub(1, 55)))
             end
             push("   ↑ you MUST own these badges first, or quest-prompts won't show.")
+            push("")
+        elseif #weakPre > 0 then
+            push("╔══════════════════════════════════════════════╗")
+            push("║  🔓 BADGE GATES IN SHARED SCRIPTS            ║")
+            push("╚══════════════════════════════════════════════╝")
+            for _, h in ipairs(weakPre) do
+                push(string.format("   • Badge %d  [%s]  @ %s",
+                    h.badgeId, h.pattern, (h.script or ""):sub(1, 55)))
+            end
+            push("   ↑ a script checks these, but NOT in this badge's award path —")
+            push("     likely a door/area gate (checks its own badge). verify in-game")
+            push("     before assuming it blocks this badge.")
             push("")
         end
 
@@ -18322,8 +18540,8 @@ local function buildGui()
                 _wkBadge.awardedCount or 0))
             push("      below for archaeology only — don't waste time on the walkthrough.")
             push("")
-        elseif prereqHits and #prereqHits > 0 then
-            wstep(string.format("earn %d prerequisite badge(s) first — see list above.", #prereqHits))
+        elseif prereqStrong > 0 then
+            wstep(string.format("earn %d prerequisite badge(s) first — see list above.", prereqStrong))
         end
         if not isRetired then
         -- v20.8.5 FIX #32: COLLECTIBLE PRECONDITION PRE-STEP
@@ -19439,14 +19657,19 @@ local function buildGui()
             end
 
             -- ╔════ v20.17.7: WORLD HINT SCAN (codes on the map) ════╗
-            if cold.worldHints and #cold.worldHints > 0 then
+            -- v20.24.0: also render when only raw world-text was captured
+            local _worldTexts = cold.worldHints and cold.worldHints.worldTexts
+            if cold.worldHints and (#cold.worldHints > 0
+               or (_worldTexts ~= nil and #_worldTexts > 0)) then
                 -- group by kind for readability
                 local byKind = {}
                 for _, h in ipairs(cold.worldHints) do
                     byKind[h.kind] = byKind[h.kind] or {}
                     table.insert(byKind[h.kind], h)
                 end
-                push(string.format("   🗺 world-hint scan: %d total findings", #cold.worldHints))
+                local _wtCount = _worldTexts and #_worldTexts or 0
+                push(string.format("   🗺 world-hint scan: %d total findings (%d rendered-text signs)",
+                    #cold.worldHints + _wtCount, _wtCount))
                 local LABELS = {
                     ["gui-text"]           = "surface/billboard text",
                     ["decal"]              = "decal/texture asset",
@@ -19508,6 +19731,37 @@ local function buildGui()
                 -- player sees every readable sign in one place.
                 local signs = {}
                 local seenSign = {}
+                -- v20.24.0: real rendered text first (with world coords),
+                -- ranked so badge-token matches, emoji/rebus signs and
+                -- sentence-like clue lines surface before generic labels.
+                if _worldTexts then
+                    local ranked = {}
+                    for _, wt in ipairs(_worldTexts) do
+                        local txt = tostring(wt.text or "")
+                        if #txt >= 1 then
+                            local isEmoji = txt:find("[^\32-\126]") ~= nil
+                            local isSentence = txt:find(" ") ~= nil
+                            local score = 0
+                            if _sharesBadgeToken(txt) then score = score + 100 end
+                            if isEmoji then score = score + 20 end
+                            if isSentence then score = score + 10 end
+                            score = score + math.min(#txt, 40) / 40
+                            table.insert(ranked, { wt = wt, txt = txt, score = score })
+                        end
+                    end
+                    table.sort(ranked, function(a, b) return a.score > b.score end)
+                    for _, r in ipairs(ranked) do
+                        local key = "t|" .. r.txt
+                        if not seenSign[key] then
+                            seenSign[key] = true
+                            table.insert(signs, {
+                                text = r.txt, where = r.wt.where, tag = "world-text",
+                                pos = r.wt.pos, count = r.wt.count or 1,
+                                shape = r.wt.shape,
+                            })
+                        end
+                    end
+                end
                 for _, h in ipairs(cold.worldHints) do
                     local txt, where, tag
                     if h.kind == "gui-text" and h.text then
@@ -19520,7 +19774,7 @@ local function buildGui()
                         tag = "hint-prop"
                     end
                     if txt and #txt >= 2 then
-                        local key = tostring(where or "?") .. "|" .. txt
+                        local key = "t|" .. txt
                         if not seenSign[key] then
                             seenSign[key] = true
                             if tag == "surface-text" and not _sharesBadgeToken(txt) then
@@ -19535,10 +19789,19 @@ local function buildGui()
                 end
                 if #signs > 0 then
                     push("   🪧 WORLD TEXT SIGNS (rendered on world surfaces — clues, not typed codes):")
-                    for i = 1, math.min(14, #signs) do
+                    for i = 1, math.min(18, #signs) do
                         local s = signs[i]
-                        push(string.format("      · %q @ %s  [%s]",
-                            tostring(s.text):sub(1, 80), s.where or "?", s.tag or "?"))
+                        local posStr = ""
+                        if s.pos then
+                            posStr = string.format("@(%.0f,%.0f,%.0f)  ",
+                                s.pos.X, s.pos.Y, s.pos.Z)
+                        end
+                        push(string.format("      · %q  %s×%d  [%s]  %s",
+                            tostring(s.text):sub(1, 80), posStr, s.count or 1,
+                            s.tag or "?", tostring(s.where or "?"):sub(1, 70)))
+                    end
+                    if #signs > 18 then
+                        push(string.format("      ...and %d more", #signs - 18))
                     end
                     push("")
                 end

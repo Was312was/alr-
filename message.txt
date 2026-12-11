@@ -105,6 +105,15 @@
                AwardBadge guards and recipe/mapping tables (Burger→Badge).
                Feeds module evidence into CrossSourceLinker, so config-table
                mechanics surface as leads instead of raw intent strings.
+    v20.26.1: class-token expansion (Bunboozled→burger/cauldron/potion),
+               single-token badges no longer fall to "no-signal", balanced-brace
+               table extraction for nested recipes, require()-key mapping leads,
+               and rendered sign codes are never hidden when a code surface exists.
+    v20.26.2: chain fusion — prompt+config+intent+remote agreement emits one
+               fused lead (bonus 1200); generic "badge/event/quest" remote
+               matches demoted; deep table leaves (400) shown instead of
+               metadata; prompt hitboxes excluded from invisible items;
+               5-stud detectors with no token match flagged as other-badge.
 --]]
 
 local HttpService      = game:GetService("HttpService")
@@ -123,7 +132,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.26.0"
+local ANALYZER_VERSION = "v20.26.2"
 
 -- v20.18.4: generic badge words must not drive matching. "event" alone matched
 -- 60 BreakEvent/DarknessPart props and 10 remotes on the RB Battles badge.
@@ -6259,7 +6268,7 @@ TargetedModuleReader = {}
 TargetedModuleReader._srcCache = {}
 TargetedModuleReader._cachePlace = 0
 TargetedModuleReader.THRESHOLD = 40
-TargetedModuleReader.MAX_KEYS = 200
+TargetedModuleReader.MAX_KEYS = 400
 TargetedModuleReader.MAX_CONSTS = 100
 
 TMR_CLASSES = {
@@ -6274,6 +6283,25 @@ TMR_CONFIG_WORDS = {"config","data","settings","quest","reward","event","mission
 TMR_NOISE = {"admin","moderate","logger","analytics","telemetry","camera","localization","debug","benchmark"}
 TMR_TABLE_WORDS = {"recipe","rewardmap","questconfig","itemtooutput","rewards","mapping","output","answers","validinputs","secretcode","answermap","codemap","keymap"}
 TMR_INTERACT_WORDS = {"prompt","interact","touch","click","activate","trigger"}
+
+-- v20.26.1: curated class expansion for badge tokens. "Bunboozled" must also
+-- match BurgerPart / Cauldron / Potion, not just the literal word. Deliberately
+-- excludes broad words (hidden/secret/key/code) that would flood matches.
+BADGE_CLASS_EXPANSION = {
+    FOOD = {"burger","cauldron","potion","recipe","ingredient","cookie","cake","pie","cheese","bread","meat","brew","chef","stew","soup"},
+    TRICK = {"prank","fool","trick","joke","gag","bamboozle","boozle"},
+    MAGIC = {"potion","elixir","cauldron","brew","spell","rune","relic","charm"},
+    SEQUENCE = {"cipher","sequence","passcode","keypad"},
+    COMBAT = {"boss","defeat"},
+    SCAVENGER = {"scavenger","fragment","piece","egg"},
+}
+
+-- v20.26.2: tokens so generic that matching them alone is not evidence.
+GENERIC_LEAD_TOKENS = {
+    badge = true, event = true, events = true, quest = true, quests = true,
+    reward = true, rewards = true, secret = true, secrets = true, hidden = true,
+    unlock = true, code = true, key = true,
+}
 
 function _tmrInList(low, list)
     for _, w in ipairs(list) do
@@ -6312,27 +6340,41 @@ end
 
 function _tmrExtractTables(src)
     local out = {}
-    for tname, body in src:gmatch("([%w_]+)%s*=%s*{([^{}]*)}") do
-        local tl = tname:lower()
-        local isClass = _tmrInList(tl, TMR_TABLE_WORDS) ~= nil
-        local entries = {}
-        for k, v in body:gmatch("([%a_][%w_%s%-]*)%s*=%s*\"([^\"]*)\"") do
-            k = k:gsub("^%s+", ""):gsub("%s+$", "")
-            if #k > 0 and #k < 40 and #v >= 2 and #v <= 80 then
-                entries[#entries + 1] = { key = k, value = v }
-            end
-            if #entries >= 60 then break end
+    local pos = 1
+    while #out < 8 do
+        local s, bracePos, tname = src:find("([%w_]+)%s*=%s*{", pos)
+        if not s then break end
+        -- balanced-brace scan so nested recipe tables are captured
+        local depth, i = 1, bracePos + 1
+        while i <= #src and depth > 0 do
+            local ch = src:sub(i, i)
+            if ch == "{" then depth = depth + 1
+            elseif ch == "}" then depth = depth - 1 end
+            i = i + 1
         end
-        if #entries == 0 then
-            for k, v in body:gmatch("%[\"([^\"]+)\"%]%s*=%s*\"([^\"]*)\"") do
-                entries[#entries + 1] = { key = k, value = v }
+        local body = src:sub(bracePos + 1, i - 2)
+        pos = i
+        if #body <= 20000 then
+            local tl = tname:lower()
+            local isClass = _tmrInList(tl, TMR_TABLE_WORDS) ~= nil
+            local entries = {}
+            for k, v in body:gmatch("([%a_][%w_%s%-]*)%s*=%s*\"([^\"]*)\"") do
+                k = k:gsub("^%s+", ""):gsub("%s+$", "")
+                if #k > 0 and #k < 40 and #v >= 2 and #v <= 80 then
+                    entries[#entries + 1] = { key = k, value = v }
+                end
                 if #entries >= 60 then break end
             end
+            if #entries == 0 then
+                for k, v in body:gmatch("%[\"([^\"]+)\"%]%s*=%s*\"([^\"]*)\"") do
+                    entries[#entries + 1] = { key = k, value = v }
+                    if #entries >= 60 then break end
+                end
+            end
+            if #entries >= 3 and (isClass or #entries >= 6) then
+                out[#out + 1] = { name = tname, entries = entries }
+            end
         end
-        if #entries >= 3 and (isClass or #entries >= 6) then
-            out[#out + 1] = { name = tname, entries = entries }
-        end
-        if #out >= 8 then break end
     end
     return out
 end
@@ -6544,6 +6586,7 @@ function CrossSourceLinker.build(cold, badgeName, badgeDesc)
             gcRef = opts.gcRef and 1 or 0,
             locMatch = opts.locMatch and 1 or 0,
             bonus = opts.bonus or 0,
+            generic = opts.generic or 0,
             confidence = opts.confidence or "medium",
         }
         leads[#leads + 1] = lead
@@ -6694,6 +6737,22 @@ function CrossSourceLinker.build(cold, badgeName, badgeDesc)
             local lead = newLead(string.format(
                 "Fire %s%s — name matches the badge/quest tokens.", r.path, argStr),
                 { tokenOverlap = math.max(1, r._relevance or 1) })
+            -- v20.26.2: a remote that only matched "badge"/"event"/"quest" is a
+            -- weak generic match; demote it so class-specific evidence wins.
+            local lowRemote = tostring(r.path):lower()
+            local specific = false
+            for tok in pairs(tokens) do
+                if #tok >= 4 and not GENERIC_LEAD_TOKENS[tok]
+                   and lowRemote:find(tok, 1, true) then
+                    specific = true; break
+                end
+            end
+            if not specific and (lowRemote:find("badge", 1, true)
+               or lowRemote:find("event", 1, true)
+               or lowRemote:find("quest", 1, true)) then
+                lead.generic = 1
+                lead.confidence = "low"
+            end
             addEv(lead, "remote", r.path, "class=" .. tostring(r.class or "?"))
             if r.argShapes then
                 local first
@@ -6840,6 +6899,22 @@ function CrossSourceLinker.build(cold, badgeName, badgeDesc)
             end
         end
         local emittedConst = 0
+        -- mapping from the require() flatten — works even when source parsing
+        -- fails (nested recipe tables). Value containing a class/badge token.
+        local emittedKey = 0
+        for _, k in ipairs(m.tableKeys or {}) do
+            if emittedKey >= 2 then break end
+            local th = tokenHits(k.value)
+            if th > 0 and #tostring(k.value) >= 3 then
+                local lead = newLead(string.format(
+                    "Module %s exposes `%s` = `%s`. If that is the mechanic, use `%s` as the input.",
+                    mpath, k.keyPath, k.value, k.value),
+                    { bonus = 500, tokenOverlap = th, confidence = "high" })
+                addEv(lead, "module", mpath .. "." .. k.keyPath, k.value)
+                addEv(lead, "badge", badgeName or "?", "value token match")
+                emittedKey = emittedKey + 1
+            end
+        end
         local special = m.awardBadgePresent or #(m.tables or {}) > 0
         if special then
             for _, c in ipairs(m.stringConstants or {}) do
@@ -6876,6 +6951,119 @@ function CrossSourceLinker.build(cold, badgeName, badgeDesc)
         end
     end
 
+    -- 11.5) ACTION-CHAIN SYNTHESIS — when a workspace anchor, a prompt, a
+    -- config module, a remote and server-intent strings all share a badge
+    -- CLASS token, emit one fused chain lead instead of five single-source ones.
+    do
+        local classTok = {}
+        for _, list in pairs(BADGE_CLASS_EXPANSION) do
+            for _, w in ipairs(list) do classTok[w] = true end
+        end
+        local function classHit(text)
+            local low = tostring(text or ""):lower()
+            local n = 0
+            for tok in pairs(classTok) do
+                if tokens[tok] and low:find(tok, 1, true) then n = n + 1 end
+            end
+            return n
+        end
+        local chainPart, chainPrompt, chainRemote, chainModule
+        for _, a in ipairs(cold.locationAnchors or {}) do
+            if not chainPart and a.pos and classHit(a.path) > 0 then chainPart = a end
+        end
+        for _, p in ipairs(cold.interestingPrompts or {}) do
+            if not chainPrompt and classHit((p.path or "") .. " " .. (p.object or "") .. " " .. (p.action or "")) > 0 then
+                chainPrompt = p
+            end
+        end
+        for _, r in ipairs(cold.candidateRemotes or {}) do
+            if not chainRemote and classHit(r.path) > 0 then chainRemote = r end
+        end
+        for _, m in ipairs(cold.extractedModules or {}) do
+            if not chainModule then
+                if classHit(m.path) > 0 then
+                    chainModule = m
+                else
+                    for _, k in ipairs(m.tableKeys or {}) do
+                        if classHit(k.value) > 0 then chainModule = m; break end
+                    end
+                end
+            end
+        end
+        local intentHit = false
+        do
+            local c = _serverIntentCache[tostring(PlaceId)]
+            if c and c.hits then
+                for _, h in ipairs(c.hits) do
+                    if classHit(h.where) > 0 then intentHit = true; break end
+                end
+            end
+        end
+        local groups = 0
+        for _, v in ipairs({ chainPart, chainPrompt, chainRemote, chainModule }) do
+            if v then groups = groups + 1 end
+        end
+        if intentHit then groups = groups + 1 end
+        if groups >= 3 and (chainPart or chainPrompt) then
+            local steps = {}
+            if chainPart then
+                table.insert(steps, string.format("go to %s at (%.0f, %.0f, %.0f)",
+                    chainPart.path, chainPart.pos.X, chainPart.pos.Y, chainPart.pos.Z))
+            end
+            if chainPrompt then
+                table.insert(steps, string.format("hold %s (%s)",
+                    chainPrompt.object ~= "" and chainPrompt.object or chainPrompt.path,
+                    chainPrompt.action ~= "" and chainPrompt.action or "E"))
+            end
+            if chainRemote then
+                table.insert(steps, "fire " .. chainRemote.path)
+            end
+            local action = "Chain: " .. table.concat(steps, " → ")
+            if chainModule then
+                action = action .. string.format(". Recipe/data in %s.", chainModule.path)
+            end
+            local lead = newLead(action, {
+                bonus = 1200, locMatch = true, tokenOverlap = groups,
+                confidence = "high",
+            })
+            if chainPart then addEv(lead, "workspace", chainPart.path, "class-token anchor") end
+            if chainPrompt then
+                addEv(lead, "prompt", chainPrompt.path,
+                    (chainPrompt.action or "") .. " " .. (chainPrompt.object or ""))
+            end
+            if chainRemote then addEv(lead, "remote", chainRemote.path, "class-token remote") end
+            if chainModule then addEv(lead, "module", chainModule.path, "extracted config") end
+            if intentHit then addEv(lead, "intent", "server-intent", "class token") end
+        end
+    end
+
+    -- 12) rendered code-shaped sign text ------------------------------------
+    local hasCodeSurface = false
+    for _, tb in ipairs(cold.textBoxes or {}) do
+        if not _isAdminTextBox(tb.path) then hasCodeSurface = true; break end
+    end
+    if not hasCodeSurface then
+        for _, a in ipairs(cold.locationAnchors or {}) do
+            if a.path and a.path:lower():find("secretcode", 1, true) then
+                hasCodeSurface = true; break
+            end
+        end
+    end
+    local emittedCode = 0
+    for _, h in ipairs(cold.worldHints or {}) do
+        if emittedCode >= 3 then break end
+        if h.kind == "gui-text" and h.text
+           and (h.shape == "code-caps" or h.shape == "alnum-code" or h.shape == "numeric") then
+            local lead = newLead(string.format(
+                "Sign text `%s` at %s looks like a code. Try it on the code-entry TextBox.",
+                tostring(h.text):sub(1, 60), tostring(h.where or "?"):sub(1, 60)),
+                { bonus = 250, tokenOverlap = tokenHits(h.text) })
+            addEv(lead, "world-text", h.where or "?", h.text)
+            if hasCodeSurface then addEv(lead, "textbox", "code-entry", "present") end
+            emittedCode = emittedCode + 1
+        end
+    end
+
     -- score + rank (user's formula) -----------------------------------------
     for _, l in ipairs(leads) do
         local conn = 0
@@ -6891,6 +7079,7 @@ function CrossSourceLinker.build(cold, badgeName, badgeDesc)
             + (l.gcRef or 0) * 1000
             + (l.locMatch or 0) * 500
             + (l.bonus or 0)
+            - (l.generic or 0) * 200
         if conn >= 3 then l.confidence = "high"
         elseif conn >= 2 and l.confidence ~= "high" then l.confidence = "medium" end
     end
@@ -6996,10 +7185,36 @@ function QIE.coldInference(badgeId, scripts, badgeDesc, badgeName)
     end
     if meaningfulNameTokens < 2 and next(scriptTokens) then
         tokenSource = "award-site-scope"
-    elseif meaningfulNameTokens < 2 and not next(scriptTokens) then
+    elseif meaningfulNameTokens < 1 and not next(scriptTokens) then
         tokenSource = "no-signal"
     elseif next(scriptTokens) then
         tokenSource = "name+desc+award-site"
+    end
+
+    -- v20.26.1: semantic class expansion. A badge whose name decomposes into a
+    -- class (FOOD/TRICK/MAGIC/…) inherits that class's object words at weight 1
+    -- so workspace parts and config keys can match it ("Bunboozled" → burger,
+    -- cauldron, potion). Curated to avoid flooding on hidden/secret/key.
+    do
+        local badgeText = ((badgeName or "") .. " " .. (badgeDesc or "")):lower()
+        local added = 0
+        for cls, list in pairs(TMR_CLASSES) do
+            local matchedClass = false
+            for _, w in ipairs(list) do
+                if badgeText:find(w, 1, true) then matchedClass = true; break end
+            end
+            if matchedClass then
+                for _, w in ipairs(BADGE_CLASS_EXPANSION[cls] or {}) do
+                    if not tokens[w] then
+                        tokens[w] = 1
+                        added = added + 1
+                    end
+                end
+            end
+        end
+        if added > 0 and tokenSource == "no-signal" then
+            tokenSource = "name+class"
+        end
     end
 
     -- v20.24.4: generic/placeholder badge name + no award site → derive tokens
@@ -9230,7 +9445,9 @@ function scanInvisibleItems(cancelled)
                and not isMapNoise and not isCharModel
                and not _isVehicleNoise(d:GetFullName())
                and not RIG_PART_NAMES[nm]
-               and not _GENERIC_PART_NAMES[nm] and #nm > 2 then
+               and not _GENERIC_PART_NAMES[nm] and #nm > 2
+               and d:FindFirstChildOfClass("ProximityPrompt") == nil
+               and d:FindFirstChildOfClass("ClickDetector") == nil then
                 local path = fullLower
                 -- skip character/rig internals (secondary check)
                 if not (path:find("humanoid", 1, true)
@@ -18933,6 +19150,10 @@ local function buildGui()
                 if b.isClickDetector then
                     push(string.format("        max distance: %d studs (unusually short — hidden)",
                         math.floor(b.maxActivationDistance or 0)))
+                    if (b.maxActivationDistance or 99) <= 5
+                       and not _sharesBadgeToken(b.parentName or "") then
+                        push("        🎯 5-stud detector, no badge-token match — likely a DIFFERENT badge's collectible")
+                    end
                 else
                     local keyStr = b.keyboardKey ~= "" and b.keyboardKey or "E"
                     local holdStr = (b.holdDuration or 0) > 0 and string.format(" (hold %.1fs)", b.holdDuration) or ""
@@ -20398,10 +20619,16 @@ local function buildGui()
                         push(string.format("        └ awardBadgePresent = true%s",
                             m.guardCondition and (" (guard: " .. tostring(m.guardCondition):sub(1, 80) .. ")") or ""))
                     elseif shownLine == 0 then
-                        if m.tableKeys and #m.tableKeys > 0 then
-                            local k = m.tableKeys[1]
-                            push(string.format("        └ %s = %q", k.keyPath, k.value))
-                        elseif m.stringConstants and #m.stringConstants > 0 then
+                        local sk = 0
+                        for _, k in ipairs(m.tableKeys or {}) do
+                            if sk >= 3 then break end
+                            local sv = tostring(k.value)
+                            if sv ~= "true" and sv ~= "false" and #sv >= 2 then
+                                push(string.format("        └ %s = %q", k.keyPath, sv))
+                                sk = sk + 1
+                            end
+                        end
+                        if sk == 0 and m.stringConstants and #m.stringConstants > 0 then
                             push(string.format("        └ constant %q", m.stringConstants[1]))
                         end
                     end
@@ -20785,6 +21012,22 @@ local function buildGui()
                     or metaL:find("passcode", 1, true) ~= nil
                     or metaL:find("password", 1, true) ~= nil
                     or metaL:find("cipher", 1, true) ~= nil
+                -- v20.26.1: a rendered code-shaped sign, or a code-entry TextBox,
+                -- is proof the badge is code-related even with empty metadata.
+                if not codeRelevant then
+                    for _, h in ipairs(cold.worldHints or {}) do
+                        if (h.kind == "gui-text" or h.kind == "letter-scatter")
+                           and (h.shape == "code-caps" or h.shape == "alnum-code"
+                                or h.shape == "numeric") then
+                            codeRelevant = true; break
+                        end
+                    end
+                end
+                if not codeRelevant then
+                    for _, tb in ipairs(cold.textBoxes or {}) do
+                        if not _isAdminTextBox(tb.path) then codeRelevant = true; break end
+                    end
+                end
                 if codeRelevant then
                     local top = WorldHintScanner.topCodes(cold.worldHints, 8)
                     local relevantTop = {}

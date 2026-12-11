@@ -92,6 +92,13 @@
                admin/dev TextBoxes filtered; engine identifiers no longer
                misclassified as base64; generic-name badges derive tokens from
                passive observation; disabled-script constants are mined.
+    v20.25.0: CrossSourceLinker — evidence-carrying signal graph. Leads are
+               scored by connection count (multi-source > single-source) with
+               the rank formula: conn*100 + tokens*10 + causal*50 + path*30
+               - noise*20 - read_only*30 - admin*100 + gc*1000 + loc*500.
+               Adds inventory×workspace, causal×token, disabled-script×badge,
+               UI-text×inventory, prereq contextualization, and prints per-lead
+               evidence tuples in the solution file.
 --]]
 
 local HttpService      = game:GetService("HttpService")
@@ -110,7 +117,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.24.4"
+local ANALYZER_VERSION = "v20.25.0"
 
 -- v20.18.4: generic badge words must not drive matching. "event" alone matched
 -- 60 BreakEvent/DarknessPart props and 10 remotes on the RB Battles badge.
@@ -6235,6 +6242,343 @@ function WorldHintScanner.topCodes(hints, max)
     return out
 end
 
+-- ═════════════════════════════════════════════════════════════════════════════
+-- v20.25.0: CrossSourceLinker — turns the client-readable sources into a signal
+-- graph. Every lead carries evidence tuples naming the sources that support it,
+-- and the rank formula rewards connection count, so a signal backed by 3
+-- sources beats a single-source guess. This is what makes the answer that is
+-- "already in the raw data" actually surface.
+-- ═════════════════════════════════════════════════════════════════════════════
+CrossSourceLinker = {}
+CrossSourceLinker.MAX_LEADS = 12
+CrossSourceLinker._metaCache = {}
+
+function CrossSourceLinker.build(cold, badgeName, badgeDesc)
+    cold = cold or {}
+    local tokens = cold._tokens or BadgeRelevance.tokens(badgeName or "", badgeDesc or "")
+    local awardSitePath = (cold._relevance and cold._relevance.awardSitePath) or nil
+    local leads = {}
+
+    local function tokenHits(text)
+        local low = tostring(text or ""):lower()
+        local n = 0
+        for tok in pairs(tokens) do
+            if #tok >= 3 and low:find(tok, 1, true) then n = n + 1 end
+        end
+        return n
+    end
+
+    local function newLead(action, opts)
+        opts = opts or {}
+        local lead = {
+            action = action, evidence = {}, sources = {},
+            tokenOverlap = opts.tokenOverlap or 0,
+            causalConfidence = opts.causalConfidence or 0,
+            pathCommon = opts.pathCommon or 0,
+            noise = opts.noise or 0,
+            readOnly = opts.readOnly and 1 or 0,
+            admin = opts.admin and 1 or 0,
+            gcRef = opts.gcRef and 1 or 0,
+            locMatch = opts.locMatch and 1 or 0,
+            confidence = opts.confidence or "medium",
+        }
+        leads[#leads + 1] = lead
+        return lead
+    end
+
+    local function addEv(lead, sourceType, ref, value)
+        lead.sources[sourceType] = true
+        if #lead.evidence < 8 then
+            lead.evidence[#lead.evidence + 1] = {
+                source_type = sourceType,
+                ref = tostring(ref or "?"):sub(1, 90),
+                value = value and tostring(value):sub(1, 60) or nil,
+            }
+        end
+    end
+
+    -- 1) GC award function — the strongest single signal --------------------
+    local srv = cold.server or {}
+    if srv.gcByBadgeId and #srv.gcByBadgeId > 0 then
+        local entry = srv.gcByBadgeId[1]
+        local consts, ups = {}, {}
+        for _, c in ipairs(entry.constants or {}) do
+            if c.t == "string" and #c.v >= 3 and #c.v <= 60 then consts[#consts + 1] = c.v end
+        end
+        for _, u in ipairs(entry.upvalues or {}) do
+            if u.t == "string" and #u.v >= 3 and #u.v <= 60 then ups[#ups + 1] = u.v end
+        end
+        local matchedPart
+        for _, name in ipairs(consts) do
+            local low = name:lower()
+            for _, a in ipairs(cold.locationAnchors or {}) do
+                if a.path and a.path:lower():find(low, 1, true) then matchedPart = a; break end
+            end
+            if matchedPart then break end
+        end
+        local action
+        if matchedPart and matchedPart.pos then
+            action = string.format(
+                "The server's award function references %q. Go to %s at (%.0f, %.0f, %.0f) and interact — that name is in the award chain.",
+                consts[1] or "?", matchedPart.path,
+                matchedPart.pos.X, matchedPart.pos.Y, matchedPart.pos.Z)
+        else
+            action = string.format(
+                "The server's award function references: %s. Match these against workspace instance names to find the trigger.",
+                #consts > 0 and table.concat(consts, " | "):sub(1, 160) or "this badge id")
+        end
+        local lead = newLead(action, { gcRef = true, confidence = "high" })
+        addEv(lead, "gc", entry.module or "award-function", "references badge id")
+        if #consts > 0 then addEv(lead, "gc", "constants", table.concat(consts, " | "):sub(1, 120)) end
+        if #ups > 0 then addEv(lead, "gc", "upvalues", table.concat(ups, " | "):sub(1, 120)) end
+        if matchedPart then addEv(lead, "workspace", matchedPart.path, "award-const match") end
+    end
+
+    -- 2) Location anchors (token-matched) + inventory cross-reference -------
+    local bestAnchor
+    local usedInv = {}
+    if next(tokens) then
+        local scored = {}
+        for _, a in ipairs(cold.locationAnchors or {}) do
+            local s = BadgeRelevance.score(a.path or "", tokens)
+            if s >= 3 then
+                scored[#scored + 1] = { a = a, s = s, tw = tokenHits(a.path) }
+            end
+        end
+        table.sort(scored, function(x, y) return x.s > y.s end)
+        for i = 1, math.min(4, #scored) do
+            local e = scored[i]
+            local a = e.a
+            if a.pos then
+                if not bestAnchor then bestAnchor = a end
+                local lead = newLead(string.format(
+                        "Go to %s at (%.0f, %.0f, %.0f) and interact with it (token-match ×%d).",
+                        a.path, a.pos.X, a.pos.Y, a.pos.Z, e.s),
+                    { tokenOverlap = e.tw, locMatch = true,
+                      pathCommon = BadgeRelevance.pathCommonality(a.path, awardSitePath),
+                      confidence = "high" })
+                addEv(lead, "workspace", a.path, "kind=" .. tostring(a.kind or "?"))
+                addEv(lead, "badge", badgeName or "?", "token-match ×" .. tostring(e.tw))
+                local low = a.path:lower()
+                if low:find("secret", 1, true) or low:find("boss", 1, true)
+                   or low:find("basement", 1, true) or low:find("exit", 1, true) then
+                    addEv(lead, "zone", a.path, "secret-area")
+                    lead.locMatch = 1
+                end
+                for _, inv in ipairs(cold.matchedInventory or {}) do
+                    local il = tostring(inv.name):lower()
+                    local shared
+                    for tok in pairs(tokens) do
+                        if #tok >= 4 and il:find(tok, 1, true) and low:find(tok, 1, true) then
+                            shared = tok; break
+                        end
+                    end
+                    if shared then
+                        usedInv[inv.name] = true
+                        addEv(lead, "inventory", inv.name, "shared token: " .. shared)
+                        lead.action = string.format(
+                            "Equip %s, go to %s at (%.0f, %.0f, %.0f), and use it (shared token: %s).",
+                            inv.name, a.path, a.pos.X, a.pos.Y, a.pos.Z, shared)
+                        break
+                    end
+                end
+            end
+        end
+    end
+
+    -- 3) Inventory-only (no location yet) -----------------------------------
+    for _, inv in ipairs(cold.matchedInventory or {}) do
+        if not usedInv[inv.name] then
+            local lead = newLead(string.format(
+                "You are holding %s — it matches this badge's token/action. Try using it.",
+                inv.name), { tokenOverlap = math.max(1, inv._relevance or 1) })
+            addEv(lead, "inventory", inv.name, "class=" .. tostring(inv.class or "?"))
+            addEv(lead, "badge", badgeName or "?", "inventory token match")
+        end
+    end
+
+    -- 4) Emote-command pattern ----------------------------------------------
+    if cold.emoteCommand and #cold.emoteCommand > 0 then
+        local at = bestAnchor
+        local lead
+        if at and at.pos then
+            lead = newLead(string.format(
+                "Type '/e %s' in chat while standing at %s (%.0f, %.0f, %.0f).",
+                cold.emoteCommand, at.path, at.pos.X, at.pos.Y, at.pos.Z),
+                { locMatch = true, tokenOverlap = 2, confidence = "high" })
+            addEv(lead, "workspace", at.path, "token-matched location")
+        else
+            lead = newLead(string.format(
+                "Type '/e %s' in chat while standing on the token-matching surface.",
+                cold.emoteCommand), { tokenOverlap = 2 })
+        end
+        addEv(lead, "badge", "/e " .. cold.emoteCommand, "emote pattern")
+    end
+
+    -- 5) Remotes (never generic / read-only) --------------------------------
+    for _, r in ipairs(cold.candidateRemotes or {}) do
+        if not _isGenericUiRemote(r.path) and not _isReadOnlyRemote(r.path) then
+            local argStr = ""
+            if r.argShapes and next(r.argShapes) then
+                local shapes = {}
+                for s, c in pairs(r.argShapes) do
+                    shapes[#shapes + 1] = string.format("(%s)×%d", s, c)
+                end
+                table.sort(shapes)
+                argStr = " with " .. table.concat(shapes, " | "):sub(1, 120)
+            end
+            local lead = newLead(string.format(
+                "Fire %s%s — name matches the badge/quest tokens.", r.path, argStr),
+                { tokenOverlap = math.max(1, r._relevance or 1) })
+            addEv(lead, "remote", r.path, "class=" .. tostring(r.class or "?"))
+            if r.argShapes then
+                local first
+                for s in pairs(r.argShapes) do first = s; break end
+                if first then addEv(lead, "remote-args", r.path, "callers fire " .. first) end
+            end
+            if bestAnchor and tokenHits(r.path) > 0 then
+                addEv(lead, "workspace", bestAnchor.path, "adjacent interaction surface")
+            end
+        end
+    end
+
+    -- 6) Causal pair × token ------------------------------------------------
+    local causalList = {}
+    for _, rec in pairs(QIE.causal or {}) do causalList[#causalList + 1] = rec end
+    table.sort(causalList, function(a, b) return (a.count or 0) > (b.count or 0) end)
+    local shownCausal = 0
+    for _, rec in ipairs(causalList) do
+        if shownCausal >= 3 then break end
+        local pred, curr = tostring(rec.pred or "?"), tostring(rec.curr or "?")
+        local th = math.max(tokenHits(pred), tokenHits(curr))
+        if th > 0 or (rec.count or 0) >= 3 then
+            local lead = newLead(string.format(
+                "Observed %s → %s ×%d. Reproduce it: do the first action and watch the second.",
+                pred:sub(1, 45), curr:sub(1, 45), rec.count or 0),
+                { tokenOverlap = th,
+                  causalConfidence = math.min(rec.count or 1, 5) / 5,
+                  confidence = (rec.count or 0) >= 2 and "high" or "medium" })
+            addEv(lead, "causal", pred:sub(1, 60), "→ " .. curr:sub(1, 60))
+            if th > 0 then addEv(lead, "badge", badgeName or "?", "token in pair") end
+            shownCausal = shownCausal + 1
+        end
+    end
+
+    -- 7) Disabled-script constants ------------------------------------------
+    local shownDormant = 0
+    for _, d in ipairs(cold.dormant or {}) do
+        if shownDormant >= 3 then break end
+        if d.kind == "disabled-script" and d.constants then
+            for _, c in ipairs(d.constants) do
+                local th = tokenHits(c)
+                if th > 0 or (d.hasAward and #c >= 8) then
+                    local lead = newLead(string.format(
+                        "Disabled script %s contains %q%s.", d.path, c,
+                        d.hasAward and " and calls AwardBadge" or ""),
+                        { tokenOverlap = th,
+                          pathCommon = BadgeRelevance.pathCommonality(d.path, awardSitePath),
+                          confidence = d.hasAward and "high" or "medium" })
+                    addEv(lead, "disabled-script", d.path, "constant: " .. c)
+                    if d.hasAward then addEv(lead, "code", d.path, "AwardBadge present") end
+                    if th > 0 then addEv(lead, "badge", badgeName or "?", "token in constant") end
+                    shownDormant = shownDormant + 1
+                    break
+                end
+            end
+        end
+    end
+
+    -- 8) UI text × inventory timeline ---------------------------------------
+    local shownUi = 0
+    for _, add in ipairs(PassiveWatcher.backpackAdds or {}) do
+        if shownUi >= 2 then break end
+        for _, ui in ipairs(PassiveWatcher.uiTextChanges or {}) do
+            local dt = math.abs((add.clock or 0) - (ui.clock or 0))
+            if dt <= 2 and type(ui.text) == "string" and #ui.text >= 3
+               and (tokenHits(ui.text) > 0 or tokenHits(add.name) > 0) then
+                local lead = newLead(string.format(
+                    "UI said %q when %q was added — the item is likely %q.",
+                    ui.text:sub(1, 40), add.name or "?", ui.text:sub(1, 40)),
+                    { tokenOverlap = math.max(tokenHits(ui.text), tokenHits(add.name)),
+                      causalConfidence = 0.6 })
+                addEv(lead, "ui-text", ui.text:sub(1, 60), string.format("%.1fs", dt))
+                addEv(lead, "inventory", add.name or "?", "added")
+                shownUi = shownUi + 1
+                break
+            end
+        end
+    end
+
+    -- 9) Prerequisite chain contextualized ---------------------------------
+    local shownPre = 0
+    for _, h in ipairs(cold._prereqHits or {}) do
+        if shownPre >= 2 then break end
+        if h.strong then
+            local meta = CrossSourceLinker._metaCache[h.badgeId]
+            if meta == nil then
+                pcall(function() meta = BadgeOracle.fetchBadgeMeta(h.badgeId) end)
+                CrossSourceLinker._metaCache[h.badgeId] = meta or false
+            end
+            local nm = (type(meta) == "table" and (meta.name or meta.displayName))
+                or ("badge " .. tostring(h.badgeId))
+            local q = tostring(nm):lower()
+            local questy = q:find("hunt") or q:find("event") or q:find("collect")
+                or q:find("find") or q:find("complete")
+            local lead = newLead(string.format(
+                "Earn %q (badge %d) first%s.", nm, h.badgeId,
+                questy and " — that is a quest/event badge, so finish its objective" or ""),
+                { confidence = "high" })
+            addEv(lead, "prerequisite", "badge " .. tostring(h.badgeId), nm)
+            addEv(lead, "code", h.script or "?", h.pattern or "UserHasBadgeAsync")
+            shownPre = shownPre + 1
+        end
+    end
+
+    -- 10) Module config leaks ------------------------------------------------
+    for _, mc in ipairs(cold.moduleConfigs or {}) do
+        if not _isAdminTextBox(mc.script) then
+            local lead = newLead(string.format(
+                "Leaked config %s = %q in %s — try it on the code-entry surface.",
+                mc.key or "?", mc.value or "?", mc.script or "?"),
+                { tokenOverlap = math.max(1, mc._relevance or 1) })
+            addEv(lead, "module", mc.script or "?", tostring(mc.key) .. "=" .. tostring(mc.value))
+        end
+    end
+
+    -- score + rank (user's formula) -----------------------------------------
+    for _, l in ipairs(leads) do
+        local conn = 0
+        for _ in pairs(l.sources) do conn = conn + 1 end
+        l.connectionCount = conn
+        l.score = conn * 100
+            + (l.tokenOverlap or 0) * 10
+            + math.floor((l.causalConfidence or 0) * 50)
+            + (l.pathCommon or 0) * 30
+            - (l.noise or 0) * 20
+            - (l.readOnly or 0) * 30
+            - (l.admin or 0) * 100
+            + (l.gcRef or 0) * 1000
+            + (l.locMatch or 0) * 500
+        if conn >= 3 then l.confidence = "high"
+        elseif conn >= 2 and l.confidence ~= "high" then l.confidence = "medium" end
+    end
+    local seenAct, uniq = {}, {}
+    for _, l in ipairs(leads) do
+        if not seenAct[l.action] then
+            seenAct[l.action] = true
+            uniq[#uniq + 1] = l
+        end
+    end
+    table.sort(uniq, function(a, b) return (a.score or 0) > (b.score or 0) end)
+    local out = {}
+    for i = 1, math.min(CrossSourceLinker.MAX_LEADS, #uniq) do
+        local l = uniq[i]
+        l.rank = i
+        out[i] = l
+    end
+    return out
+end
+
 function QIE.coldInference(badgeId, scripts, badgeDesc, badgeName)
     local staticSites = StaticTrace.chain(badgeId, scripts or {})
     QuestGraph.buildOnce(scripts or {})
@@ -7106,43 +7450,23 @@ function QIE.synthesize(cold, badgeName, badgeDesc)
         end
     end
 
-    -- v20.24.4: elevate the two "this IS the answer" signals to the front of
-    -- LEADS — a DeepGC function referencing this badge id, then token-matched
-    -- location anchors. Everything else keeps its relative order behind them.
-    local front = {}
-    if srv.gcByBadgeId and #srv.gcByBadgeId > 0 then
-        local entry = srv.gcByBadgeId[1]
-        local consts = {}
-        for _, c in ipairs(entry.constants or {}) do
-            if c.t == "string" and #c.v >= 4 and #c.v <= 60 then
-                table.insert(consts, c.v)
-            end
-        end
-        table.insert(front, string.format(
-            "🧠 START HERE — DeepGC found a loaded function that references THIS badge ID%s. That is the award chain.",
-            (#consts > 0 and (": " .. table.concat(consts, " | "):sub(1, 180)) or "")))
-    end
-    do
-        local ptokens = (cold._tokens and next(cold._tokens) and cold._tokens)
-            or BadgeRelevance.tokens(badgeName or "", badgeDesc or "")
-        if next(ptokens) then
-            local rankedAnchors = {}
-            for _, a in ipairs(cold.locationAnchors or {}) do
-                local s = BadgeRelevance.score(a.path or "", ptokens)
-                if s >= 3 and a.pos then
-                    table.insert(rankedAnchors, { a = a, s = s })
-                end
-            end
-            table.sort(rankedAnchors, function(x, y) return x.s > y.s end)
-            for i = 1, math.min(4, #rankedAnchors) do
-                local a = rankedAnchors[i].a
-                table.insert(front, string.format(
-                    "TP to (%.0f, %.0f, %.0f) and interact with %s (token-match ×%d)",
-                    a.pos.X, a.pos.Y, a.pos.Z, a.path, rankedAnchors[i].s))
+    -- v20.25.0: CrossSourceLinker owns the front of LEADS. Each lead is scored
+    -- by how many independent sources support it, so GC award functions and
+    -- multi-source (inventory × workspace × remote) clusters lead the plan.
+    local cslLeads = {}
+    pcall(function() cslLeads = CrossSourceLinker.build(cold, badgeName, badgeDesc) end)
+    if #cslLeads > 0 then
+        plan.leads = cslLeads
+        local seenAct = {}
+        for _, a in ipairs(plan.actions) do seenAct[a] = true end
+        for i = #cslLeads, 1, -1 do
+            local L = cslLeads[i]
+            if not seenAct[L.action] then
+                seenAct[L.action] = true
+                table.insert(plan.actions, 1, L.action)
             end
         end
     end
-    for i = #front, 1, -1 do table.insert(plan.actions, 1, front[i]) end
 
     return plan
 end
@@ -7174,7 +7498,37 @@ function QIE.formatSolution(plan, badgeName, badgeDesc, badgeId)
         end
         table.insert(lines, "")
     end
-    if #plan.actions > 0 then
+    if plan.leads and #plan.leads > 0 then
+        table.insert(lines, "   LEADS (cross-source, ranked):")
+        local leadSet = {}
+        for _, L in ipairs(plan.leads) do
+            leadSet[L.action] = true
+            table.insert(lines, string.format(
+                "   Rank %d · score %d · %s confidence",
+                L.rank or 0, L.score or 0, tostring(L.confidence or "?")))
+            table.insert(lines, "   Action: " .. tostring(L.action))
+            if L.evidence and #L.evidence > 0 then
+                table.insert(lines, "   Evidence:")
+                for _, ev in ipairs(L.evidence) do
+                    local val = ev.value and (" = " .. tostring(ev.value)) or ""
+                    table.insert(lines, string.format("     - %s: %s%s",
+                        tostring(ev.source_type or "?"), tostring(ev.ref or "?"), val))
+                end
+            end
+            table.insert(lines, "")
+        end
+        local rest = {}
+        for _, a in ipairs(plan.actions) do
+            if not leadSet[a] then table.insert(rest, a) end
+        end
+        if #rest > 0 then
+            table.insert(lines, "   OTHER LEADS (single-source):")
+            for i, a in ipairs(rest) do
+                table.insert(lines, string.format("      %d. %s", i, a))
+            end
+            table.insert(lines, "")
+        end
+    elseif #plan.actions > 0 then
         table.insert(lines, "   LEADS (confirm in-game):")
         for i, a in ipairs(plan.actions) do
             table.insert(lines, string.format("      %d. %s", i, a))
@@ -19551,6 +19905,9 @@ local function buildGui()
                 setProgress(1, "cold inference: award-site trace + world scan...")
                 local ok_c, c = pcall(QIE.coldInference, selected.id, cachedScripts or {}, badgeDesc, badgeName)
                 if ok_c and c then cold = c end
+                -- v20.25.0: hand the corroborated prereq hits to the linker so it
+                -- can contextualize the chain (name + quest type), not just "badge X".
+                cold._prereqHits = prereqHits or {}
                 setProgress(1, "formatting report...")
             end
 

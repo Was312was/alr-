@@ -157,6 +157,9 @@
     v20.27.1: player overhead nameplates (OverheadGUI/CharName) no longer
                treated as codes; token-named world instances (Card_Shedletsky)
                and BadgeID props become leads.
+    v20.27.2: UGC/secret pedestals (IsSecret/BadgeId/UGCModel attributes) become
+               high-confidence leads with their Claim prompt; covers event
+               reward pedestals like the Hunt/R20 UGCPedestalSecret.
 --]]
 
 local HttpService      = game:GetService("HttpService")
@@ -175,7 +178,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.27.1"
+local ANALYZER_VERSION = "v20.27.2"
 
 -- v20.18.4: generic badge words must not drive matching. "event" alone matched
 -- 60 BreakEvent/DarknessPart props and 10 remotes on the RB Battles badge.
@@ -7256,6 +7259,36 @@ function CrossSourceLinker.build(cold, badgeName, badgeDesc)
             if chainRemote then addEv(lead, "remote", chainRemote.path, "class-token remote") end
             if chainModule then addEv(lead, "module", chainModule.path, "extracted config") end
             if intentHit then addEv(lead, "intent", "server-intent", "class token") end
+        end
+    end
+
+    -- 11.7) UGC / secret pedestals — props carrying IsSecret / BadgeId /
+    -- UGCModel attributes (event reward points). These are the claim surfaces.
+    do
+        local grouped, order = {}, {}
+        for _, h in ipairs(cold.worldHints or {}) do
+            if h.kind == "attribute" and h.attr and h.where then
+                local a = tostring(h.attr):lower()
+                if a == "issecret" or a == "badgeid" or a == "ugcmodel"
+                   or a:find("ugc", 1, true) or a:find("pedestal", 1, true) then
+                    local g = grouped[h.where]
+                    if not g then
+                        g = { where = h.where, attrs = {} }
+                        grouped[h.where] = g
+                        order[#order + 1] = g
+                    end
+                    g.attrs[#g.attrs + 1] = tostring(h.attr) .. "=" .. tostring(h.value)
+                end
+            end
+        end
+        for i = 1, math.min(4, #order) do
+            local g = order[i]
+            local lead = newLead(string.format(
+                "UGC/secret pedestal at %s (%s). Hold Claim on its prompt / check its CheckRemote.",
+                tostring(g.where):sub(1, 80), table.concat(g.attrs, ", "):sub(1, 120)),
+                { bonus = 700, confidence = "high" })
+            addEv(lead, "workspace", g.where, "UGC pedestal")
+            addEv(lead, "attribute", g.where, table.concat(g.attrs, ", "):sub(1, 80))
         end
     end
 

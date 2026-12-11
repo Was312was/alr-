@@ -99,6 +99,12 @@
                Adds inventory×workspace, causal×token, disabled-script×badge,
                UI-text×inventory, prereq contextualization, and prints per-lead
                evidence tuples in the solution file.
+    v20.26.0: TargetedModuleReader — scores ModuleScripts by certainty and
+               decompiles only those ≥ 40 (max 8, 3s budget, source cache).
+               Extracts require() tables, flattened keys, string constants,
+               AwardBadge guards and recipe/mapping tables (Burger→Badge).
+               Feeds module evidence into CrossSourceLinker, so config-table
+               mechanics surface as leads instead of raw intent strings.
 --]]
 
 local HttpService      = game:GetService("HttpService")
@@ -117,7 +123,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.25.0"
+local ANALYZER_VERSION = "v20.26.0"
 
 -- v20.18.4: generic badge words must not drive matching. "event" alone matched
 -- 60 BreakEvent/DarknessPart props and 10 remotes on the RB Battles badge.
@@ -6243,6 +6249,263 @@ function WorldHintScanner.topCodes(hints, max)
 end
 
 -- ═════════════════════════════════════════════════════════════════════════════
+-- v20.26.0: TargetedModuleReader — decompile a ModuleScript ONLY when its name
+-- or path is high-certainty badge-relevant, then extract return tables, table
+-- keys, string constants, guards and recipe/mapping tables. These become
+-- evidence in CrossSourceLinker, so a config that maps "Burger" → a badge
+-- surfaces as a real lead instead of a blind "server-intent string".
+-- ═════════════════════════════════════════════════════════════════════════════
+TargetedModuleReader = {}
+TargetedModuleReader._srcCache = {}
+TargetedModuleReader._cachePlace = 0
+TargetedModuleReader.THRESHOLD = 40
+TargetedModuleReader.MAX_KEYS = 200
+TargetedModuleReader.MAX_CONSTS = 100
+
+TMR_CLASSES = {
+    FOOD = {"bun","burger","cheese","bread","cake","pie","meat","cookie","recipe","potion","ingredient","brew","cauldron"},
+    TRICK = {"bamboozle","boozled","prank","fool","trick","joke","hidden","secret","gag"},
+    MAGIC = {"potion","elixir","cauldron","brew","spell","rune","orb","relic","charm"},
+    SEQUENCE = {"code","cipher","sequence","order","step","pattern","pad","key","unlock"},
+    COMBAT = {"boss","mob","enemy","fight","damage","health","kill","defeat"},
+    SCAVENGER = {"scavenger","fragment","piece","egg","collect","find","gather","hunt"},
+}
+TMR_CONFIG_WORDS = {"config","data","settings","quest","reward","event","mission","puzzle","code","secret"}
+TMR_NOISE = {"admin","moderate","logger","analytics","telemetry","camera","localization","debug","benchmark"}
+TMR_TABLE_WORDS = {"recipe","rewardmap","questconfig","itemtooutput","rewards","mapping","output","answers","validinputs","secretcode","answermap","codemap","keymap"}
+TMR_INTERACT_WORDS = {"prompt","interact","touch","click","activate","trigger"}
+
+function _tmrInList(low, list)
+    for _, w in ipairs(list) do
+        if low:find(w, 1, true) then return w end
+    end
+    return nil
+end
+
+function _tmrFlatten(t, out, prefix, depth, seen)
+    if type(t) ~= "table" or depth > 4 or #out >= TargetedModuleReader.MAX_KEYS then return end
+    if seen[t] then return end
+    seen[t] = true
+    for k, v in pairs(t) do
+        if #out >= TargetedModuleReader.MAX_KEYS then break end
+        local kp = (prefix == "") and tostring(k) or (prefix .. "." .. tostring(k))
+        local tv = type(v)
+        if tv == "string" or tv == "number" or tv == "boolean" then
+            out[#out + 1] = { keyPath = kp, value = tostring(v):sub(1, 80) }
+        elseif tv == "table" then
+            _tmrFlatten(v, out, kp, depth + 1, seen)
+        end
+    end
+end
+
+function _tmrStrings(src)
+    local out, seen = {}, {}
+    local function add(v)
+        if #v < 3 or #v > 80 or seen[v] then return end
+        seen[v] = true
+        if #out < TargetedModuleReader.MAX_CONSTS then out[#out + 1] = v end
+    end
+    for v in src:gmatch('"([^"\n]+)"') do add(v) end
+    for v in src:gmatch("'([^'\n]+)'") do add(v) end
+    return out
+end
+
+function _tmrExtractTables(src)
+    local out = {}
+    for tname, body in src:gmatch("([%w_]+)%s*=%s*{([^{}]*)}") do
+        local tl = tname:lower()
+        local isClass = _tmrInList(tl, TMR_TABLE_WORDS) ~= nil
+        local entries = {}
+        for k, v in body:gmatch("([%a_][%w_%s%-]*)%s*=%s*\"([^\"]*)\"") do
+            k = k:gsub("^%s+", ""):gsub("%s+$", "")
+            if #k > 0 and #k < 40 and #v >= 2 and #v <= 80 then
+                entries[#entries + 1] = { key = k, value = v }
+            end
+            if #entries >= 60 then break end
+        end
+        if #entries == 0 then
+            for k, v in body:gmatch("%[\"([^\"]+)\"%]%s*=%s*\"([^\"]*)\"") do
+                entries[#entries + 1] = { key = k, value = v }
+                if #entries >= 60 then break end
+            end
+        end
+        if #entries >= 3 and (isClass or #entries >= 6) then
+            out[#out + 1] = { name = tname, entries = entries }
+        end
+        if #out >= 8 then break end
+    end
+    return out
+end
+
+function TargetedModuleReader.scan(ctx, maxModules, budgetMs)
+    ctx = ctx or {}
+    local tokens = ctx.tokens or {}
+    local scripts = ctx.scripts or {}
+    local staticSites = ctx.staticSites or {}
+    local maxM = maxModules or 8
+    local budget = (budgetMs or 3000) / 1000
+
+    if TargetedModuleReader._cachePlace ~= PlaceId then
+        TargetedModuleReader._srcCache = {}
+        TargetedModuleReader._cachePlace = PlaceId
+    end
+
+    -- badge semantic classes
+    local badgeText = ((ctx.badgeName or "") .. " " .. (ctx.badgeDesc or "")):lower()
+    local badgeClasses = {}
+    for cls, list in pairs(TMR_CLASSES) do
+        for _, w in ipairs(list) do
+            if badgeText:find(w, 1, true) then badgeClasses[cls] = true; break end
+        end
+    end
+    for tok in pairs(tokens) do
+        for cls, list in pairs(TMR_CLASSES) do
+            if not badgeClasses[cls] then
+                for _, w in ipairs(list) do
+                    if tok:find(w, 1, true) or w:find(tok, 1, true) then
+                        badgeClasses[cls] = true; break
+                    end
+                end
+            end
+        end
+    end
+
+    local awardPaths = {}
+    for _, s in ipairs(staticSites) do
+        if s.script then awardPaths[s.script] = true end
+    end
+
+    -- server-intent cache only (never trigger a fresh 12s scan here)
+    local intentPaths = {}
+    do
+        local c = _serverIntentCache[tostring(PlaceId)]
+        if c and c.hits then
+            for _, h in ipairs(c.hits) do intentPaths[h.where] = true end
+        end
+    end
+
+    local scored = {}
+    for _, d in ipairs(scripts) do
+        local okm, isMod = pcall(function() return d:IsA("ModuleScript") end)
+        if okm and isMod then
+            local path = d:GetFullName()
+            local name = d.Name:lower()
+            local lowPath = path:lower()
+            local score, reasons, matched = 0, {}, {}
+
+            -- +40 badge token in name
+            for tok in pairs(tokens) do
+                if #tok >= 4 and name:find(tok, 1, true) then
+                    score = score + 40
+                    reasons[#reasons + 1] = "name token:" .. tok
+                    matched[#matched + 1] = tok
+                    break
+                end
+            end
+            -- +25 semantic class
+            for cls in pairs(badgeClasses) do
+                local w = _tmrInList(name, TMR_CLASSES[cls])
+                if w then
+                    score = score + 25
+                    reasons[#reasons + 1] = "class:" .. cls .. "/" .. w
+                    break
+                end
+            end
+            -- +20 appeared in server-intent scan
+            if intentPaths[path] then
+                score = score + 20
+                reasons[#reasons + 1] = "server-intent hit"
+            end
+            -- +15 dev-config name
+            local cw = _tmrInList(name, TMR_CONFIG_WORDS)
+            if cw then
+                score = score + 15
+                reasons[#reasons + 1] = "config-name:" .. cw
+            end
+            -- +15 under ReplicatedStorage with a token in the ancestor path
+            if lowPath:find("replicatedstorage", 1, true) then
+                local parent = lowPath:match("^(.*)%.")
+                if parent then
+                    for tok in pairs(tokens) do
+                        if #tok >= 4 and parent:find(tok, 1, true) then
+                            score = score + 15
+                            reasons[#reasons + 1] = "rs-ancestor token:" .. tok
+                            break
+                        end
+                    end
+                end
+            end
+            -- +10 static award site inside it
+            if awardPaths[path] then
+                score = score + 10
+                reasons[#reasons + 1] = "award-site"
+            end
+            -- -30 noise
+            local nw = _tmrInList(name, TMR_NOISE)
+            if nw then
+                score = score - 30
+                reasons[#reasons + 1] = "noise:" .. nw
+            end
+            if name:match("^dev") or name:find("_dev", 1, true) or name:find("dev$") then
+                score = score - 30
+                reasons[#reasons + 1] = "noise:dev"
+            end
+            -- -15 PlayerScripts UI
+            if lowPath:find("players.", 1, true) and lowPath:find("playerscripts", 1, true) then
+                score = score - 15
+                reasons[#reasons + 1] = "player-ui"
+            end
+
+            if score >= TargetedModuleReader.THRESHOLD then
+                scored[#scored + 1] = {
+                    inst = d, path = path, certainty = math.min(100, score),
+                    reasons = reasons, matched = matched,
+                }
+            end
+        end
+    end
+    table.sort(scored, function(a, b) return a.certainty > b.certainty end)
+
+    local out = {}
+    local t0 = os.clock()
+    for i = 1, math.min(maxM, #scored) do
+        if (os.clock() - t0) > budget then break end
+        local cand = scored[i]
+        local src = TargetedModuleReader._srcCache[cand.path]
+        if src == nil then
+            src = safeSource(cand.inst) or false
+            TargetedModuleReader._srcCache[cand.path] = src
+        end
+        if src and (os.clock() - t0) <= budget then
+            local ret = safeRequire(cand.inst, 0.35)
+            local tableKeys = {}
+            if type(ret) == "table" then _tmrFlatten(ret, tableKeys, "", 1, {}) end
+            local consts = _tmrStrings(src)
+            local award = src:find("AwardBadge", 1, true) or src:find("BadgeService", 1, true)
+            local guard
+            if award then
+                local pos = src:find("AwardBadge", 1, true)
+                if pos then guard = _enclosingIf(src, pos) end
+            end
+            out[#out + 1] = {
+                path = cand.path,
+                certainty = cand.certainty,
+                source = src,
+                returnTable = (type(ret) == "table") and ret or nil,
+                tableKeys = tableKeys,
+                stringConstants = consts,
+                matchedTokens = cand.matched,
+                awardBadgePresent = award and true or false,
+                guardCondition = guard,
+                evidenceReasons = cand.reasons,
+                tables = _tmrExtractTables(src),
+            }
+        end
+    end
+    return out
+end
+
+-- ═════════════════════════════════════════════════════════════════════════════
 -- v20.25.0: CrossSourceLinker — turns the client-readable sources into a signal
 -- graph. Every lead carries evidence tuples naming the sources that support it,
 -- and the rank formula rewards connection count, so a signal backed by 3
@@ -6280,6 +6543,7 @@ function CrossSourceLinker.build(cold, badgeName, badgeDesc)
             admin = opts.admin and 1 or 0,
             gcRef = opts.gcRef and 1 or 0,
             locMatch = opts.locMatch and 1 or 0,
+            bonus = opts.bonus or 0,
             confidence = opts.confidence or "medium",
         }
         leads[#leads + 1] = lead
@@ -6545,6 +6809,73 @@ function CrossSourceLinker.build(cold, badgeName, badgeDesc)
         end
     end
 
+    -- 11) Targeted module reads (recipe/mapping tables, leaked constants) ---
+    for _, m in ipairs(cold.extractedModules or {}) do
+        local mpath = tostring(m.path or "?")
+        if m.awardBadgePresent then
+            local lead = newLead(string.format(
+                "The server's award function for this badge is in %s.%s",
+                mpath,
+                m.guardCondition and (" Guard: `" .. tostring(m.guardCondition):sub(1, 120) .. "`") or ""),
+                { bonus = 900, gcRef = true, confidence = "high" })
+            addEv(lead, "module", mpath, "AwardBadge present")
+            if m.guardCondition then
+                addEv(lead, "code", mpath, "guard: " .. tostring(m.guardCondition):sub(1, 60))
+            end
+            addEv(lead, "gc", mpath, "award function")
+        end
+        local emittedRecipe = 0
+        for _, tbl in ipairs(m.tables or {}) do
+            for _, e in ipairs(tbl.entries or {}) do
+                local th = tokenHits(e.value)
+                if th > 0 and emittedRecipe < 2 then
+                    local lead = newLead(string.format(
+                        "Config maps `%s` → `%s` in %s.%s. If the mechanic matches, use `%s` as the input (equip/submit/place).",
+                        e.key, e.value, mpath, tbl.name, e.key),
+                        { bonus = 500, tokenOverlap = th, confidence = "high" })
+                    addEv(lead, "module", mpath .. "." .. tbl.name, e.key .. "=" .. e.value)
+                    addEv(lead, "badge", badgeName or "?", "value token match")
+                    emittedRecipe = emittedRecipe + 1
+                end
+            end
+        end
+        local emittedConst = 0
+        local special = m.awardBadgePresent or #(m.tables or {}) > 0
+        if special then
+            for _, c in ipairs(m.stringConstants or {}) do
+                if emittedConst >= 2 then break end
+                local shape = _codeShape(c)
+                if shape and (shape == "numeric" or shape == "code-caps" or shape == "alnum-code") then
+                    local lead = newLead(string.format(
+                        "Leaked constant `%s` in %s. Try it on a code-entry TextBox or as a remote arg.",
+                        c, mpath), { bonus = 300, tokenOverlap = 1 })
+                    addEv(lead, "module", mpath, "constant: " .. c)
+                    addEv(lead, "code", mpath, "shape=" .. shape)
+                    emittedConst = emittedConst + 1
+                end
+            end
+        end
+        local emittedRef = 0
+        for _, tbl in ipairs(m.tables or {}) do
+            for _, e in ipairs(tbl.entries or {}) do
+                if emittedRef >= 1 then break end
+                if _tmrInList(tostring(e.key):lower(), TMR_INTERACT_WORDS) and tostring(e.value):find("%.") then
+                    for _, a in ipairs(cold.locationAnchors or {}) do
+                        if a.path and a.path:find(e.value, 1, true) then
+                            local lead = newLead(string.format(
+                                "Config entry `%s` references %s. Interact with that instance to trigger the config action.",
+                                e.key, e.value), { bonus = 400, locMatch = true })
+                            addEv(lead, "module", mpath .. "." .. tbl.name, e.key .. "=" .. e.value)
+                            addEv(lead, "workspace", a.path, "config reference")
+                            emittedRef = 1
+                            break
+                        end
+                    end
+                end
+            end
+        end
+    end
+
     -- score + rank (user's formula) -----------------------------------------
     for _, l in ipairs(leads) do
         local conn = 0
@@ -6559,6 +6890,7 @@ function CrossSourceLinker.build(cold, badgeName, badgeDesc)
             - (l.admin or 0) * 100
             + (l.gcRef or 0) * 1000
             + (l.locMatch or 0) * 500
+            + (l.bonus or 0)
         if conn >= 3 then l.confidence = "high"
         elseif conn >= 2 and l.confidence ~= "high" then l.confidence = "medium" end
     end
@@ -6735,6 +7067,19 @@ function QIE.coldInference(badgeId, scripts, badgeDesc, badgeName)
         end
     end
 
+    -- v20.26.0: targeted module decompilation — only modules that clear the
+    -- certainty threshold. Results feed CrossSourceLinker as evidence.
+    local extractedModules = {}
+    pcall(function()
+        extractedModules = TargetedModuleReader.scan({
+            scripts = scripts or {},
+            tokens = tokens,
+            badgeName = badgeName,
+            badgeDesc = badgeDesc,
+            staticSites = staticSites,
+        }, 8, 3000)
+    end)
+
     -- v20.21: emote-command badges (/e dance4) — the command is the strongest token
     local emoteCommand = tostring(badgeName or ""):match("^/e%s*(%S+)")
     if emoteCommand and #emoteCommand > 0 then
@@ -6865,6 +7210,7 @@ function QIE.coldInference(badgeId, scripts, badgeDesc, badgeName)
         server = server,
         worldHints = worldHints,
         locationAnchors = locationAnchors,
+        extractedModules = extractedModules,
     }
 end
 
@@ -20032,6 +20378,33 @@ local function buildGui()
                     end
                     push(string.format("      %s  placeholder=%q%s",
                         tb.path, tb.placeholder, hs))
+                end
+            end
+            -- v20.26.0: targeted module reads (only high-certainty modules)
+            if cold.extractedModules and #cold.extractedModules > 0 then
+                push(string.format("   📖 TARGETED MODULE READ: %d module(s) decompiled (certainty ≥ %d)",
+                    #cold.extractedModules, TargetedModuleReader.THRESHOLD))
+                for _, m in ipairs(cold.extractedModules) do
+                    push(string.format("      · %s (certainty %d)", m.path, m.certainty))
+                    local shownLine = 0
+                    for _, tbl in ipairs(m.tables or {}) do
+                        for _, e in ipairs(tbl.entries or {}) do
+                            if shownLine >= 3 then break end
+                            push(string.format("        └ %s.%s = %q", tbl.name, e.key, e.value))
+                            shownLine = shownLine + 1
+                        end
+                    end
+                    if m.awardBadgePresent then
+                        push(string.format("        └ awardBadgePresent = true%s",
+                            m.guardCondition and (" (guard: " .. tostring(m.guardCondition):sub(1, 80) .. ")") or ""))
+                    elseif shownLine == 0 then
+                        if m.tableKeys and #m.tableKeys > 0 then
+                            local k = m.tableKeys[1]
+                            push(string.format("        └ %s = %q", k.keyPath, k.value))
+                        elseif m.stringConstants and #m.stringConstants > 0 then
+                            push(string.format("        └ constant %q", m.stringConstants[1]))
+                        end
+                    end
                 end
             end
             -- v20.17.5: dormant / dev-scaffolded content (pre-activation signals)

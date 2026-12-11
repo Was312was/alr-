@@ -151,6 +151,9 @@
     v20.26.12: phrase hints ("the code is X", "password is X", "answer is X")
                become rank-1 leads with the extracted value; character body/
                shirt text no longer counted as a map code.
+    v20.27.0: winter-event polish — gift/present/ornament/stocking/snowglobe/
+               gingerbread/reindeer/sleigh/wreath collectible + quest nouns;
+               PlayerGui mission scan capped at 4k nodes / 1s.
 --]]
 
 local HttpService      = game:GetService("HttpService")
@@ -169,7 +172,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.26.12"
+local ANALYZER_VERSION = "v20.27.0"
 
 -- v20.18.4: generic badge words must not drive matching. "event" alone matched
 -- 60 BreakEvent/DarknessPart props and 10 remotes on the RB Battles badge.
@@ -4087,6 +4090,9 @@ local QUESTY_NOUNS = {
     "orb","token","amulet","charm","sigil","scroll","note","page","journal",
     "pedestal","altar","shrine","vault","terminal","chest","safe","podium",
     "crystal","heart","essence","piece",
+    -- v20.27.0: winter-event objects
+    "ornament","stocking","sleigh","reindeer","snowglobe","gingerbread",
+    "nutcracker","mistletoe","tinsel","icicle","advent","wreath",
 }
 local QUESTY_REMOTE = {
     "award","grant","unlock","badge","secret","quest","check","verify",
@@ -7595,7 +7601,10 @@ function QIE.coldInference(badgeId, scripts, badgeDesc, badgeName)
         local pg = LocalPlayer and LocalPlayer:FindFirstChildOfClass("PlayerGui")
         if pg then
             local seen = {}
+            local nUI, tUI = 0, os.clock()
             for _, d in ipairs(pg:GetDescendants()) do
+                nUI = nUI + 1
+                if nUI > 4000 or (os.clock() - tUI) > 1 then break end
                 local fullLow = d:GetFullName():lower()
                 if (d:IsA("TextLabel") or d:IsA("TextButton"))
                    and not fullLow:find("hd admin", 1, true)
@@ -13638,6 +13647,10 @@ local function buildGui()
         "nymph", "gem", "coin", "token", "orb", "crystal", "fragment",
         "treasure", "pickup", "hunt", "collectible", "medallion",
         "artifact", "relic", "shard",
+        -- v20.27.0: winter-event collectibles (token match, so safe)
+        "gift", "gifts", "present", "presents", "ornament", "ornaments",
+        "stocking", "stockings", "snowglobe", "snowglobes", "candycane",
+        "gingerbread", "reindeer", "sleigh", "wreath", "tinsel", "nutcracker",
     }
     -- plural stemmer (coins → coin, trophies → trophy, items → item)
     local function _stemPlural(s)

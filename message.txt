@@ -154,6 +154,9 @@
     v20.27.0: winter-event polish — gift/present/ornament/stocking/snowglobe/
                gingerbread/reindeer/sleigh/wreath collectible + quest nouns;
                PlayerGui mission scan capped at 4k nodes / 1s.
+    v20.27.1: player overhead nameplates (OverheadGUI/CharName) no longer
+               treated as codes; token-named world instances (Card_Shedletsky)
+               and BadgeID props become leads.
 --]]
 
 local HttpService      = game:GetService("HttpService")
@@ -172,7 +175,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.27.0"
+local ANALYZER_VERSION = "v20.27.1"
 
 -- v20.18.4: generic badge words must not drive matching. "event" alone matched
 -- 60 BreakEvent/DarknessPart props and 10 remotes on the RB Battles badge.
@@ -5766,6 +5769,9 @@ function _isWorldTextNoise(txt, where)
     if w:find("nametag", 1, true) or w:find("name tag", 1, true)
        or w:find("overhead", 1, true) or w:find("healthbar", 1, true)
        or w:find("statusbar", 1, true) then return true end
+    -- v20.27.1: player overhead nameplates are usernames, not map codes
+    if w:find("overheadgui", 1, true) or w:find("charname", 1, true)
+       or w:find(".character.", 1, true) then return true end
     -- v20.26.12: character body/shirt text is player data, not a map hint
     if w:find(".torso.", 1, true) or w:find(".head.", 1, true)
        or w:find(".humanoidrootpart.", 1, true) or w:find("humanoid", 1, true) then
@@ -7253,6 +7259,31 @@ function CrossSourceLinker.build(cold, badgeName, badgeDesc)
         end
     end
 
+    -- 11.8) Token-named world instances (Card_Shedletsky) + BadgeID props.
+    for _, tn in ipairs(cold.tokenNamed or {}) do
+        local posStr = ""
+        if tn.pos then
+            posStr = string.format(" at (%.0f, %.0f, %.0f)", tn.pos.X, tn.pos.Y, tn.pos.Z)
+        end
+        local lead = newLead(string.format(
+            "Instance %q at %s%s matches this badge's distinctive token — inspect/interact with it.",
+            tostring(tn.name):sub(1, 50), tostring(tn.path or "?"):sub(1, 80), posStr),
+            { bonus = 650, tokenOverlap = 2, confidence = "medium" })
+        addEv(lead, "workspace", tn.path or "?", "token: " .. tostring(tn.token))
+        addEv(lead, "badge", badgeName or "?", "token in instance name")
+    end
+    for _, h in ipairs(cold.worldHints or {}) do
+        if h.kind == "value-instance" and h.name
+           and tostring(h.name):lower():find("badgeid", 1, true) then
+            local lead = newLead(string.format(
+                "Map stores %s = %s at %s — likely the prerequisite badge id.",
+                tostring(h.name), tostring(h.value), tostring(h.where or "?"):sub(1, 70)),
+                { bonus = 500, confidence = "high" })
+            addEv(lead, "value", h.where or "?", tostring(h.name) .. "=" .. tostring(h.value))
+            addEv(lead, "badge", badgeName or "?", "prerequisite candidate")
+        end
+    end
+
     -- 11.9) Phrase hints — a rendered sign literally stating the code/answer.
     for _, h in ipairs(cold.worldHints or {}) do
         if h.kind == "gui-text" and h.text then
@@ -7664,6 +7695,38 @@ function QIE.coldInference(badgeId, scripts, badgeDesc, badgeName)
         end
     end
 
+    -- v20.27.1: token-named instances (Card_Shedletsky) with a world position.
+    local tokenNamed = {}
+    do
+        local seenN, n = {}, 0
+        for _, d in ipairs(workspaceDescendants()) do
+            n = n + 1
+            if n > 40000 or #tokenNamed >= 20 then break end
+            local nm = d.Name:lower()
+            if #nm >= 4 then
+                for tok in pairs(anchorTokens) do
+                    if #tok >= 7 and nm:find(tok, 1, true) and not seenN[d:GetFullName()] then
+                        local model = d:FindFirstAncestorOfClass("Model")
+                        local isChar = model and Players:GetPlayerFromCharacter(model) ~= nil
+                        if not isChar then
+                            local node, pos, depth = d, nil, 0
+                            while node and depth < 6 do
+                                if node:IsA("BasePart") then pos = node.Position; break end
+                                node = node.Parent; depth = depth + 1
+                            end
+                            seenN[d:GetFullName()] = true
+                            tokenNamed[#tokenNamed + 1] = {
+                                name = d.Name, path = d:GetFullName(),
+                                class = d.ClassName, pos = pos, token = tok,
+                            }
+                        end
+                        break
+                    end
+                end
+            end
+        end
+    end
+
     -- v20.26.0: targeted module decompilation — only modules that clear the
     -- certainty threshold. Results feed CrossSourceLinker as evidence.
     local extractedModules = {}
@@ -7812,6 +7875,7 @@ function QIE.coldInference(badgeId, scripts, badgeDesc, badgeName)
         linkedRemotes = linkedRemotes,
         uiPhrases = uiPhrases,
         questTags = questTags,
+        tokenNamed = tokenNamed,
         _anchorTokens = anchorTokens,
         _genericTokens = genericTokens,
     }

@@ -82,6 +82,16 @@
                script no longer marks X as a hard prerequisite. It is REQUIRED
                only when that script also mentions this badge's id; otherwise it
                is shown as a shared/global gate (doors checking their own badge).
+    v20.24.3: gift-hunt / winter-event vocabulary — gifts, presents, santa,
+               reindeer, sleigh, snow/frost/icy, carols, cookies, ornaments etc.
+               added to SERVER_INTENT_PATTERNS and UI_QUEST_WORDS so event
+               surfaces are detectable before the window opens.
+    v20.24.4: LEADS rank elevation — DeepGC badge-id matches and token-matched
+               location anchors now lead the plan; read-only getters (Get/Fetch/
+               Query/Has/Is/Check…) are downranked and never offered as triggers;
+               admin/dev TextBoxes filtered; engine identifiers no longer
+               misclassified as base64; generic-name badges derive tokens from
+               passive observation; disabled-script constants are mined.
 --]]
 
 local HttpService      = game:GetService("HttpService")
@@ -100,7 +110,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.24.2"
+local ANALYZER_VERSION = "v20.24.4"
 
 -- v20.18.4: generic badge words must not drive matching. "event" alone matched
 -- 60 BreakEvent/DarknessPart props and 10 remotes on the RB Battles badge.
@@ -1008,6 +1018,11 @@ local SERVER_INTENT_PATTERNS = {
     "SecretQuest","HiddenQuest","HiddenBadge","SecretBadge","HiddenAchievement","EasterEgg",
     "EasterEggReward","HiddenReward","UGCReward","FragmentReward","HubUGC",
     "AwardSecret","SecretUnlock","MysteryReward",
+    -- v20.24.3: gift-hunt / winter-event intent
+    "OpenGift","UnwrapGift","PresentBox","SantaDelivery","WrappedItem","GiftCode",
+    "HolidayUnlock","WinterBadge","SnowmanInteract","ElfDialog","ChristmasEvent","Gift_",
+    "Snow","Snowball","Icicle","Fireplace","Cookie","Milk","Reindeer","Sleigh","Carol",
+    "Ornament","Mistletoe",
 }
 
 -- UI narration keyword set — quest-ish text shows up in dialog, toasts, prompt
@@ -1049,6 +1064,10 @@ local UI_QUEST_WORDS = {
     " of ","out of","remaining","all found","gathered","all collected","all placed",
     -- outfit / gear
     "wear","equip","loadout","uniform","outfit","classic gear","full set",
+    -- v20.24.3: gift-hunt / winter-event language
+    "gift","present","unwrap","wrapped","box","holiday","winter","snow","snowball",
+    "frost","icy","cold","jingle","santa","elf","reindeer","sleigh","cookie","carol",
+    "merry","ornament","mistletoe",
 }
 
 function _pwUiLooksQuestish(txt)
@@ -4064,6 +4083,12 @@ function WorldScan.gather(opts)
         for _, d in ipairs(wsDesc) do
             if (os.clock() - t0) > 10 then break end
             if d:IsA("ProximityPrompt") and #out.prompts < maxEach then
+                local ppos
+                pcall(function()
+                    local p = d.Parent
+                    while p and not p:IsA("BasePart") do p = p.Parent end
+                    if p then ppos = p.Position end
+                end)
                 table.insert(out.prompts, {
                     path = d:GetFullName(),
                     action = tostring(d.ActionText or ""),
@@ -4071,11 +4096,19 @@ function WorldScan.gather(opts)
                     hold = d.HoldDuration or 0,
                     enabled = d.Enabled,
                     range = d.MaxActivationDistance,
+                    pos = ppos,
                 })
             elseif d:IsA("ClickDetector") and #out.clickers < maxEach then
+                local cpos
+                pcall(function()
+                    local p = d.Parent
+                    while p and not p:IsA("BasePart") do p = p.Parent end
+                    if p then cpos = p.Position end
+                end)
                 table.insert(out.clickers, {
                     path = d:GetFullName(),
                     dist = d.MaxActivationDistance,
+                    pos = cpos,
                 })
             elseif (d:IsA("Seat") or d:IsA("VehicleSeat")) and #out.seats < maxEach then
                 table.insert(out.seats, {
@@ -4230,7 +4263,7 @@ local BadgeRelevance = {}
 local TOOL_ACTION_WORDS = {
     "dance", "drink", "throw", "wear", "eat", "use", "drop", "equip",
     "smash", "stir", "blow", "light", "ignite", "pour", "mix", "plant",
-    "grow", "water", "harvest", "pick",
+    "grow", "water", "harvest", "pick", "swing", "open", "unwrap",
 }
 
 local GENERIC_UI_REMOTES = {
@@ -4243,6 +4276,37 @@ function _isGenericUiRemote(path)
         if p:find(s, 1, true) then return true end
     end
     return false
+end
+
+-- v20.24.4: read-only getters are QUERIES, not triggers. Profile_Get*,
+-- Bulk_Fetch*, Query*, Has*, Is*, Check*, Read*, List*, Count* should never
+-- outrank an actual action remote in an award plan.
+READ_ONLY_PREFIXES = {
+    "get","bulk","fetch","query","has","is","check","read","list","count",
+}
+function _isReadOnlyRemote(name)
+    local base = tostring(name or ""):match("([^%.]+)$") or ""
+    if base == "" then return nil end
+    -- Profile_GetData -> GetData ; GetPlayerData -> GetPlayerData
+    local tail = base:match("([^_]+)$") or base
+    local lower = tail:lower()
+    for _, p in ipairs(READ_ONLY_PREFIXES) do
+        if lower:sub(1, #p) == p then
+            local nextCh = tail:sub(#p + 1, #p + 1)
+            if nextCh == "" or nextCh:match("%u") then return true end
+        end
+    end
+    return nil
+end
+
+-- v20.24.4: admin / dev consoles are never quest code-entry surfaces.
+ADMIN_TEXTBOX_PATHS = { "moderategui", "admingui", "devconsole", "moderationpanel" }
+function _isAdminTextBox(path)
+    local p = tostring(path or ""):lower()
+    for _, s in ipairs(ADMIN_TEXTBOX_PATHS) do
+        if p:find(s, 1, true) then return true end
+    end
+    return nil
 end
 
 local NOISE_TOKENS = {
@@ -4774,10 +4838,23 @@ function DormantContent.scan()
                             if isDisabled then
                                 local src = _readScriptSource(d)
                                 local awardHere = src and src:find("AwardBadge", 1, true)
+                                -- v20.24.4: mine constants from disabled scripts too.
+                                -- Enabled=false does not hide source from decompile.
+                                local consts
+                                if src then
+                                    consts = {}
+                                    for lit in src:gmatch('"([^"\n]+)"') do
+                                        if #lit >= 4 and #lit <= 40 and #consts < 8 then
+                                            table.insert(consts, lit)
+                                        end
+                                    end
+                                    if #consts == 0 then consts = nil end
+                                end
                                 add({
                                     path = d:GetFullName(), kind = "disabled-script",
                                     class = d.ClassName,
                                     hasAward = awardHere and true or false,
+                                    constants = consts,
                                 })
                             end
                         end
@@ -5496,6 +5573,20 @@ local _NON_CODE_IDENT = {
     ["workspace"] = true, ["replicatedstorage"] = true,
 }
 
+-- v20.24.4: engine/PascalCase identifiers that satisfy the base64 charset
+-- (PlayerSpawn3, SecretLabCameras, HumanoidRootPart…) are names, not codes.
+ENGINE_IDENT_SUBSTRINGS = {
+    "humanoid","rootpart","starterplayer","basepart","replicatedstorage",
+    "serverscriptservice","playerspawn","labcameras","camera","spawn",
+    "meshpart","unionoperation","thumbnail","animation","soundid","accessory",
+}
+function _looksLikeEngineIdent(lowTrim)
+    for _, sub in ipairs(ENGINE_IDENT_SUBSTRINGS) do
+        if lowTrim:find(sub, 1, true) then return true end
+    end
+    return nil
+end
+
 function _codeShape(s)
     if type(s) ~= "string" then return nil end
     local trim = s:gsub("^%s+",""):gsub("%s+$","")
@@ -5505,9 +5596,12 @@ function _codeShape(s)
     if trim:match("^%d%d%d+$") then return "numeric" end
     -- ALL-CAPS-DIGITS-DASHES
     if trim:match("^[A-Z0-9_%-%.]+$") and trim:find("%d") and #trim >= 4 then return "code-caps" end
-    -- base64-shaped (must contain a digit; reject engine/property identifiers)
+    -- base64-shaped (must contain a digit AND a symbol/padding or >=16 chars;
+    -- reject engine/PascalCase identifiers like PlayerSpawn3 / SecretLabCameras)
     if #trim >= 12 and #trim % 4 == 0 and trim:match("^[A-Za-z0-9+/]+=*$")
-       and trim:find("%d") and not _NON_CODE_IDENT[lowTrim] then
+       and trim:find("%d")
+       and (trim:find("[+/=]") or #trim >= 16)
+       and not _NON_CODE_IDENT[lowTrim] and not _looksLikeEngineIdent(lowTrim) then
         return "base64"
     end
     -- alphanumeric passphrase (no spaces, has digit + letter)
@@ -6232,12 +6326,68 @@ function QIE.coldInference(badgeId, scripts, badgeDesc, badgeName)
         tokenSource = "name+desc+award-site"
     end
 
+    -- v20.24.4: generic/placeholder badge name + no award site → derive tokens
+    -- from what the session actually observed (dwelt regions, UI text, tools).
+    if nameIsGeneric and #staticSites == 0 then
+        local observed = {}
+        pcall(function()
+            local now = os.clock()
+            for _, r in ipairs(PassiveWatcher.uiTextChanges or {}) do
+                if type(r.text) == "string" and (now - (r.clock or now)) <= 900 then
+                    table.insert(observed, r.text)
+                end
+            end
+            for path, tot in pairs(PassiveWatcher.regionDwell or {}) do
+                if tot >= 10 then table.insert(observed, path) end
+            end
+            for _, r in ipairs(PassiveWatcher.backpackAdds or {}) do
+                if r.name then table.insert(observed, r.name) end
+            end
+        end)
+        if #observed > 0 then
+            local derived = BadgeRelevance.tokens(nil, table.concat(observed, " "):sub(1, 4000))
+            local added = 0
+            for w, c in pairs(derived) do
+                if not tokens[w] then tokens[w] = c; added = added + 1 end
+            end
+            if added > 0 and tokenSource == "no-signal" then
+                tokenSource = "passive-observation"
+            end
+        end
+    end
+
     local interestingPrompts = {}
     for _, p in ipairs(world.prompts or {}) do
         local t = ((p.object or "") .. " " .. (p.action or "")):lower()
         if _containsAny(t, QUESTY_NOUNS) or _containsAny(t, QUESTY_REMOTE)
            or p.object == "" or p.action == "" or p.hold > 0.4 then
             table.insert(interestingPrompts, p)
+        end
+    end
+
+    -- v20.24.4: LOCATION ANCHORS — every positioned surface the world scan found,
+    -- so the plan can rank "go here and touch this" above generic remotes.
+    local locationAnchors = {}
+    do
+        local seenA = {}
+        local function addAnchor(path, pos, kind, label)
+            if not path or not pos then return end
+            if seenA[path] then return end
+            seenA[path] = true
+            if #locationAnchors >= 120 then return end
+            table.insert(locationAnchors, {
+                path = path, pos = pos, kind = kind,
+                name = label or (tostring(path):match("([^%.]+)$") or path),
+            })
+        end
+        for _, p in ipairs(world.suspiciousParts or {}) do
+            addAnchor(p.path, p.pos, p.reason or "part")
+        end
+        for _, p in ipairs(interestingPrompts) do
+            if p.pos then addAnchor(p.path, p.pos, "prompt", p.object) end
+        end
+        for _, c in ipairs(world.clickers or {}) do
+            if c.pos then addAnchor(c.path, c.pos, "clicker") end
         end
     end
 
@@ -6370,12 +6520,51 @@ function QIE.coldInference(badgeId, scripts, badgeDesc, badgeName)
         dormant = dormant,
         server = server,
         worldHints = worldHints,
+        locationAnchors = locationAnchors,
     }
 end
 
 function QIE.coldHypotheses(cold)
     local out = {}
     cold = cold or {}
+
+    -- v20.24.4: a DeepGC function that references THIS badge id is the award
+    -- chain itself — rank it above every heuristic.
+    local gc = cold.server and cold.server.gcByBadgeId
+    if gc and #gc > 0 then
+        for i, entry in ipairs(gc) do
+            if i > 2 then break end
+            local consts = {}
+            for _, c in ipairs(entry.constants or {}) do
+                if c.t == "string" and #c.v >= 4 and #c.v <= 60 then
+                    table.insert(consts, c.v)
+                end
+            end
+            table.insert(out, {
+                icon = "🧠", score = 2000, confidence = "high",
+                text = string.format("DeepGC found the award function. Constants: %s",
+                    (#consts > 0 and table.concat(consts, " | "):sub(1, 200))
+                    or tostring(entry.module or "?")),
+            })
+        end
+    end
+
+    -- v20.24.4: token-matching location anchors — "TP here and touch this"
+    -- outranks a name-matched remote. This is the Glorb fix: the world scan
+    -- already knew the location; the plan just buried it.
+    local hTokens = (cold._tokens and next(cold._tokens) and cold._tokens)
+        or BadgeRelevance.tokens(cold.badgeName or "", cold.badgeDesc or "")
+    if next(hTokens) then
+        for _, a in ipairs(cold.locationAnchors or {}) do
+            local s = BadgeRelevance.score(a.path or "", hTokens)
+            if s >= 3 then
+                table.insert(out, {
+                    icon = "📍", score = 1200 + s, confidence = "high",
+                    text = string.format("Token-matched location: %s", a.path),
+                })
+            end
+        end
+    end
 
     -- Each static award site is a high-confidence lead
     for _, site in ipairs(cold.staticSites or {}) do
@@ -6413,12 +6602,17 @@ function QIE.coldHypotheses(cold)
         end
     end
 
-    -- Candidate remotes by name
+    -- Candidate remotes by name (read-only getters are queries, not triggers)
     for _, r in ipairs(cold.candidateRemotes or {}) do
+        local ro = _isReadOnlyRemote(r.path)
         table.insert(out, {
-            icon = "📡", score = 200, confidence = "medium",
-            text = string.format("Remote %s (%s) name matches award/check/verify pattern — candidate trigger.",
-                r.path, r.class),
+            icon = ro and "🔎" or "📡",
+            score = ro and 40 or 200,
+            confidence = ro and "low" or "medium",
+            text = ro and string.format("Query remote %s (%s) — READ-ONLY, not an award trigger.",
+                r.path, r.class)
+                or string.format("Remote %s (%s) name matches award/check/verify pattern — candidate trigger.",
+                    r.path, r.class),
         })
     end
 
@@ -6576,6 +6770,11 @@ function QIE.synthesize(cold, badgeName, badgeDesc)
             table.insert(plan.notes, string.format(
                 "A Disabled script containing AwardBadge sits at %s — this quest may be event-gated and waiting to activate.",
                 d.path))
+            if d.constants and #d.constants > 0 then
+                table.insert(plan.notes, string.format(
+                    "  ↳ its constants (readable even while Enabled=false): %s",
+                    table.concat(d.constants, " | "):sub(1, 160)))
+            end
         elseif d.kind == "dormant-attr" then
             dormantAttrHits = dormantAttrHits + 1
             table.insert(plan.notes, string.format(
@@ -6723,7 +6922,8 @@ function QIE.synthesize(cold, badgeName, badgeDesc)
         end
     end
     for _, r in ipairs(cold.candidateRemotes or {}) do
-        if (relevant(r) or cold._fallbackUsed) and not _isGenericUiRemote(r.path) then
+        if (relevant(r) or cold._fallbackUsed) and not _isGenericUiRemote(r.path)
+           and (cold._fallbackUsed or not _isReadOnlyRemote(r.path)) then
             -- v20.17.5: show arg shape(s) from real caller sites
             local argStr = ""
             if r.argShapes and next(r.argShapes) then
@@ -6739,7 +6939,7 @@ function QIE.synthesize(cold, badgeName, badgeDesc)
         end
     end
     for _, tb in ipairs(cold.textBoxes or {}) do
-        if relevant(tb) or cold._fallbackUsed then
+        if (relevant(tb) or cold._fallbackUsed) and not _isAdminTextBox(tb.path) then
             local handlerNote = ""
             if tb.handlers and #tb.handlers > 0 then
                 for _, h in ipairs(tb.handlers) do
@@ -6905,6 +7105,44 @@ function QIE.synthesize(cold, badgeName, badgeDesc)
             end
         end
     end
+
+    -- v20.24.4: elevate the two "this IS the answer" signals to the front of
+    -- LEADS — a DeepGC function referencing this badge id, then token-matched
+    -- location anchors. Everything else keeps its relative order behind them.
+    local front = {}
+    if srv.gcByBadgeId and #srv.gcByBadgeId > 0 then
+        local entry = srv.gcByBadgeId[1]
+        local consts = {}
+        for _, c in ipairs(entry.constants or {}) do
+            if c.t == "string" and #c.v >= 4 and #c.v <= 60 then
+                table.insert(consts, c.v)
+            end
+        end
+        table.insert(front, string.format(
+            "🧠 START HERE — DeepGC found a loaded function that references THIS badge ID%s. That is the award chain.",
+            (#consts > 0 and (": " .. table.concat(consts, " | "):sub(1, 180)) or "")))
+    end
+    do
+        local ptokens = (cold._tokens and next(cold._tokens) and cold._tokens)
+            or BadgeRelevance.tokens(badgeName or "", badgeDesc or "")
+        if next(ptokens) then
+            local rankedAnchors = {}
+            for _, a in ipairs(cold.locationAnchors or {}) do
+                local s = BadgeRelevance.score(a.path or "", ptokens)
+                if s >= 3 and a.pos then
+                    table.insert(rankedAnchors, { a = a, s = s })
+                end
+            end
+            table.sort(rankedAnchors, function(x, y) return x.s > y.s end)
+            for i = 1, math.min(4, #rankedAnchors) do
+                local a = rankedAnchors[i].a
+                table.insert(front, string.format(
+                    "TP to (%.0f, %.0f, %.0f) and interact with %s (token-match ×%d)",
+                    a.pos.X, a.pos.Y, a.pos.Z, a.path, rankedAnchors[i].s))
+            end
+        end
+    end
+    for i = #front, 1, -1 do table.insert(plan.actions, 1, front[i]) end
 
     return plan
 end

@@ -133,6 +133,10 @@
                mob-config NameTag keys); decorative props (particles, lights,
                lamps, sounds, trees, wedges) can no longer be location leads;
                per-second CollectionBookData/timestop causal noise filtered.
+    v20.26.8: token specificity — a token naming 300+ instances is place-generic
+               ("tower" in a tower game) and no longer drives anchors; parts at
+               the origin (templates/archetypes) are skipped; linked remotes
+               (remote ↔ workspace surface word match) surface as leads.
 --]]
 
 local HttpService      = game:GetService("HttpService")
@@ -151,7 +155,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.26.7"
+local ANALYZER_VERSION = "v20.26.8"
 
 -- v20.18.4: generic badge words must not drive matching. "event" alone matched
 -- 60 BreakEvent/DarknessPart props and 10 remotes on the RB Battles badge.
@@ -6607,6 +6611,7 @@ CrossSourceLinker._metaCache = {}
 function CrossSourceLinker.build(cold, badgeName, badgeDesc)
     cold = cold or {}
     local tokens = cold._tokens or BadgeRelevance.tokens(badgeName or "", badgeDesc or "")
+    local anchorTokens = cold._anchorTokens or tokens
     local awardSitePath = (cold._relevance and cold._relevance.awardSitePath) or nil
     local leads = {}
 
@@ -6751,12 +6756,17 @@ function CrossSourceLinker.build(cold, badgeName, badgeDesc)
     -- 2) Location anchors (token-matched) + inventory cross-reference -------
     local bestAnchor
     local usedInv = {}
-    if next(tokens) then
+    if next(anchorTokens) then
         local scored = {}
         for _, a in ipairs(cold.locationAnchors or {}) do
-            local s = BadgeRelevance.score(a.path or "", tokens)
+            local s = BadgeRelevance.score(a.path or "", anchorTokens)
             if s >= 3 then
-                scored[#scored + 1] = { a = a, s = s, tw = tokenHits(a.path) }
+                local tw = 0
+                local lowA = tostring(a.path or ""):lower()
+                for tok in pairs(anchorTokens) do
+                    if #tok >= 3 and lowA:find(tok, 1, true) then tw = tw + 1 end
+                end
+                scored[#scored + 1] = { a = a, s = s, tw = tw }
             end
         end
         table.sort(scored, function(x, y) return x.s > y.s end)
@@ -6791,7 +6801,7 @@ function CrossSourceLinker.build(cold, badgeName, badgeDesc)
                 for _, inv in ipairs(cold.matchedInventory or {}) do
                     local il = tostring(inv.name):lower()
                     local shared
-                    for tok in pairs(tokens) do
+                    for tok in pairs(anchorTokens) do
                         if #tok >= 4 and il:find(tok, 1, true) and low:find(tok, 1, true) then
                             shared = tok; break
                         end
@@ -6810,7 +6820,7 @@ function CrossSourceLinker.build(cold, badgeName, badgeDesc)
                 for _, r in ipairs(cold.candidateRemotes or {}) do
                     local rl = tostring(r.path or ""):lower()
                     local sharedR
-                    for tok in pairs(tokens) do
+                    for tok in pairs(anchorTokens) do
                         if #tok >= 4 and rl:find(tok, 1, true) and low:find(tok, 1, true) then
                             sharedR = tok; break
                         end
@@ -6897,6 +6907,17 @@ function CrossSourceLinker.build(cold, badgeName, badgeDesc)
                 addEv(lead, "workspace", bestAnchor.path, "adjacent interaction surface")
             end
         end
+    end
+
+    -- 5.5) Linked remotes — remote name shares a distinctive word with a
+    -- workspace surface (FlightTrialResult ↔ ActivitiesTest.FlightTrial).
+    for _, lr in ipairs(cold.linkedRemotes or {}) do
+        local lead = newLead(string.format(
+            "Fire %s — it shares %q with %s. Try it while interacting there.",
+            lr.path, lr.shared, lr.anchor),
+            { bonus = 450, tokenOverlap = 2, confidence = "medium" })
+        addEv(lead, "remote", lr.path, "shared word: " .. lr.shared)
+        addEv(lead, "workspace", lr.anchor, "shared word: " .. lr.shared)
     end
 
     -- 6) Causal pair × token ------------------------------------------------
@@ -7370,6 +7391,31 @@ function QIE.coldInference(badgeId, scripts, badgeDesc, badgeName)
         end
     end
 
+    -- v20.26.8: token specificity. A token naming hundreds of instances is
+    -- place-generic ("tower" in a tower game) and must not drive anchors.
+    local genericTokens = {}
+    do
+        local counts, n = {}, 0
+        for _, d in ipairs(workspaceDescendants()) do
+            n = n + 1
+            if n > 20000 then break end
+            local nm = d.Name:lower()
+            for tok in pairs(tokens) do
+                if #tok >= 3 and nm:find(tok, 1, true) then
+                    counts[tok] = (counts[tok] or 0) + 1
+                end
+            end
+        end
+        for tok, c in pairs(counts) do
+            if c > 300 then genericTokens[tok] = true end
+        end
+    end
+    local anchorTokens = {}
+    for tok, c in pairs(tokens) do
+        if not genericTokens[tok] then anchorTokens[tok] = c end
+    end
+    if next(anchorTokens) == nil then anchorTokens = tokens end
+
     -- v20.24.4: generic/placeholder badge name + no award site → derive tokens
     -- from what the session actually observed (dwelt regions, UI text, tools).
     if nameIsGeneric and #staticSites == 0 then
@@ -7416,6 +7462,9 @@ function QIE.coldInference(badgeId, scripts, badgeDesc, badgeName)
         local seenA = {}
         local function addAnchor(path, pos, kind, label)
             if not path or not pos then return end
+            -- v20.26.8: parts parked at the origin are templates/archetypes
+            -- (TowerMessage.ProximityPrompt ×52 at 0,0,0) — not world surfaces.
+            if pos.Magnitude < 1 then return end
             if seenA[path] then return end
             seenA[path] = true
             if #locationAnchors >= 120 then return end
@@ -7435,14 +7484,15 @@ function QIE.coldInference(badgeId, scripts, badgeDesc, badgeName)
         end
         -- v20.26.5: token-targeted touch anchors. Large floors/plates are
         -- excluded by suspiciousParts' size cap, so catch them by name.
-        if next(tokens) then
+        -- v20.26.8: use specificity-filtered tokens (not "tower" in a tower game).
+        if next(anchorTokens) then
             local n = 0
             for _, d in ipairs(workspaceDescendants()) do
                 n = n + 1
                 if n > 60000 or #locationAnchors >= 120 then break end
                 if d:IsA("BasePart") then
                     local low = d.Name:lower()
-                    for tok in pairs(tokens) do
+                    for tok in pairs(anchorTokens) do
                         if #tok >= 4 and low:find(tok, 1, true) then
                             addAnchor(d:GetFullName(), d.Position, "token-part")
                             break
@@ -7450,6 +7500,31 @@ function QIE.coldInference(badgeId, scripts, badgeDesc, badgeName)
                     end
                 end
             end
+        end
+    end
+
+    -- v20.26.8: linked remotes — a remote whose name shares a distinctive word
+    -- with a workspace surface (FlightTrialResult ↔ ActivitiesTest.FlightTrial).
+    local linkedRemotes = {}
+    do
+        local seenR = {}
+        for _, r in ipairs(world.remotes or {}) do
+            local short = tostring(r.path or ""):match("([^%.]+)$") or ""
+            local spaced = short:gsub("(%l)(%u)", "%1 %2"):lower()
+            for w in spaced:gmatch("[%a]+") do
+                if #w >= 5 and not genericTokens[w] and not seenR[r.path] then
+                    for _, a in ipairs(locationAnchors) do
+                        if tostring(a.path or ""):lower():find(w, 1, true) then
+                            seenR[r.path] = true
+                            linkedRemotes[#linkedRemotes + 1] = {
+                                path = r.path, class = r.class, shared = w, anchor = a.path,
+                            }
+                            break
+                        end
+                    end
+                end
+            end
+            if #linkedRemotes >= 12 then break end
         end
     end
 
@@ -7598,6 +7673,9 @@ function QIE.coldInference(badgeId, scripts, badgeDesc, badgeName)
         worldHints = worldHints,
         locationAnchors = locationAnchors,
         extractedModules = extractedModules,
+        linkedRemotes = linkedRemotes,
+        _anchorTokens = anchorTokens,
+        _genericTokens = genericTokens,
     }
 end
 

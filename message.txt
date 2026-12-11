@@ -121,6 +121,10 @@
                anchors lead the plan (bonus 2000/800); same-area anchor
                fallback (Backrooms.*); narrative filler words (place/know/
                there/sounds…) removed from relevance tokens.
+    v20.26.5: token-targeted touch anchors (large floors like DanceFloor were
+               skipped by the size cap); anchor×remote token fusion; DANCE/EMOTE
+               class; code-shaped sign leads demoted when the badge is not
+               code-related (stops shared sign codes outranking the real lead).
 --]]
 
 local HttpService      = game:GetService("HttpService")
@@ -139,7 +143,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.26.4"
+local ANALYZER_VERSION = "v20.26.5"
 
 -- v20.18.4: generic badge words must not drive matching. "event" alone matched
 -- 60 BreakEvent/DarknessPart props and 10 remotes on the RB Battles badge.
@@ -6291,6 +6295,7 @@ TMR_CLASSES = {
     SEQUENCE = {"code","cipher","sequence","order","step","pattern","pad","key","unlock"},
     COMBAT = {"boss","mob","enemy","fight","damage","health","kill","defeat"},
     SCAVENGER = {"scavenger","fragment","piece","egg","collect","find","gather","hunt"},
+    DANCE = {"dance","emote","dancing","groove","party","rave"},
 }
 TMR_CONFIG_WORDS = {"config","data","settings","quest","reward","event","mission","puzzle","code","secret"}
 TMR_NOISE = {"admin","moderate","logger","analytics","telemetry","camera","localization","debug","benchmark"}
@@ -6307,6 +6312,7 @@ BADGE_CLASS_EXPANSION = {
     SEQUENCE = {"cipher","sequence","passcode","keypad"},
     COMBAT = {"boss","defeat"},
     SCAVENGER = {"scavenger","fragment","piece","egg"},
+    DANCE = {"dance","dancefloor","emote","dancing","groove","party","rave"},
 }
 
 -- v20.26.2: tokens so generic that matching them alone is not evidence.
@@ -6763,6 +6769,24 @@ function CrossSourceLinker.build(cold, badgeName, badgeDesc)
                         break
                     end
                 end
+                -- v20.26.5: fuse a token-matched remote into the same anchor
+                -- lead ("go to DanceFloor + trigger DanceFloorBadgeRemote").
+                for _, r in ipairs(cold.candidateRemotes or {}) do
+                    local rl = tostring(r.path or ""):lower()
+                    local sharedR
+                    for tok in pairs(tokens) do
+                        if #tok >= 4 and rl:find(tok, 1, true) and low:find(tok, 1, true) then
+                            sharedR = tok; break
+                        end
+                    end
+                    if sharedR then
+                        addEv(lead, "remote", r.path, "shared token: " .. sharedR)
+                        lead.action = string.format(
+                            "Go to %s at (%.0f, %.0f, %.0f) and trigger it — the remote %s matches the same token (%s).",
+                            a.path, a.pos.X, a.pos.Y, a.pos.Z, r.path, sharedR)
+                        break
+                    end
+                end
             end
         end
     end
@@ -7124,6 +7148,10 @@ function CrossSourceLinker.build(cold, badgeName, badgeDesc)
         end
     end
     local emittedCode = 0
+    local _codeMeta = ((badgeName or "") .. " " .. (badgeDesc or "")):lower()
+    local _codeBadge = _codeMeta:find("code", 1, true) or _codeMeta:find("secret", 1, true)
+        or _codeMeta:find("cipher", 1, true) or _codeMeta:find("puzzle", 1, true)
+        or _codeMeta:find("passcode", 1, true) or _codeMeta:find("key", 1, true)
     for _, h in ipairs(cold.worldHints or {}) do
         if emittedCode >= 3 then break end
         if h.kind == "gui-text" and h.text
@@ -7131,7 +7159,8 @@ function CrossSourceLinker.build(cold, badgeName, badgeDesc)
             local lead = newLead(string.format(
                 "Sign text `%s` at %s looks like a code. Try it on the code-entry TextBox.",
                 tostring(h.text):sub(1, 60), tostring(h.where or "?"):sub(1, 60)),
-                { bonus = 250, tokenOverlap = tokenHits(h.text) })
+                { bonus = 250, tokenOverlap = tokenHits(h.text),
+                  generic = _codeBadge and 0 or 1 })
             addEv(lead, "world-text", h.where or "?", h.text)
             if hasCodeSurface then addEv(lead, "textbox", "code-entry", "present") end
             emittedCode = emittedCode + 1
@@ -7353,6 +7382,24 @@ function QIE.coldInference(badgeId, scripts, badgeDesc, badgeName)
         end
         for _, c in ipairs(world.clickers or {}) do
             if c.pos then addAnchor(c.path, c.pos, "clicker") end
+        end
+        -- v20.26.5: token-targeted touch anchors. Large floors/plates are
+        -- excluded by suspiciousParts' size cap, so catch them by name.
+        if next(tokens) then
+            local n = 0
+            for _, d in ipairs(workspaceDescendants()) do
+                n = n + 1
+                if n > 60000 or #locationAnchors >= 120 then break end
+                if d:IsA("BasePart") then
+                    local low = d.Name:lower()
+                    for tok in pairs(tokens) do
+                        if #tok >= 4 and low:find(tok, 1, true) then
+                            addAnchor(d:GetFullName(), d.Position, "token-part")
+                            break
+                        end
+                    end
+                end
+            end
         end
     end
 

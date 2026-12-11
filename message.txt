@@ -114,6 +114,9 @@
                matches demoted; deep table leaves (400) shown instead of
                metadata; prompt hitboxes excluded from invisible items;
                5-stud detectors with no token match flagged as other-badge.
+    v20.26.3: fix crash — _sharesBadgeToken iterated tokenize()'s ARRAY with
+               pairs() and took #tok on a number. now handles list + set. this
+               was latent until codeRelevant began calling it.
 --]]
 
 local HttpService      = game:GetService("HttpService")
@@ -132,7 +135,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.26.2"
+local ANALYZER_VERSION = "v20.26.3"
 
 -- v20.18.4: generic badge words must not drive matching. "event" alone matched
 -- 60 BreakEvent/DarknessPart props and 10 remotes on the RB Battles badge.
@@ -18648,8 +18651,11 @@ local function buildGui()
         local unrelatedGlobal = {}
         local function _sharesBadgeToken(text)
             local low = tostring(text or ""):lower()
-            for tok in pairs(tokens) do
-                if #tok >= 3 and low:find(tok, 1, true) then return true end
+            -- `tokens` is an ARRAY from tokenize(), not a set — iterate values.
+            for k, v in pairs(tokens) do
+                local tok = (type(k) == "string") and k
+                    or (type(v) == "string" and v or nil)
+                if tok and #tok >= 3 and low:find(tok, 1, true) then return true end
             end
             return false
         end

@@ -140,6 +140,11 @@
     v20.26.9: UI mission text now leads (PlayerGui imperative phrases like
                "Escape the prison within 60 seconds, ten times"); title/desc
                filler (take/back/what/will/chapter/score…) removed from tokens.
+    v20.26.10: UI mission lead requires real imperative phrasing (kills
+               "Select Delivery"/"Truck Deliveries" button labels); quest tags
+               matching a badge token ("Lockpick Interactable", "Dealer") become
+               leads; StartTime/EndTime timestamps no longer flagged as release
+               flags.
 --]]
 
 local HttpService      = game:GetService("HttpService")
@@ -158,7 +163,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.26.9"
+local ANALYZER_VERSION = "v20.26.10"
 
 -- v20.18.4: generic badge words must not drive matching. "event" alone matched
 -- 60 BreakEvent/DarknessPart props and 10 remotes on the RB Battles badge.
@@ -4824,7 +4829,7 @@ local DORMANT_NAME_TOKENS = {
 local DORMANT_ATTR_KEYS = {
     "_wip","_version","_release_date","_event_id","_pending","_active",
     "_enabled","release_at","unlock_date","activation_date","_active_from",
-    "_secret","_hidden","_locked","_future","_release","StartTime","EndTime",
+    "_secret","_hidden","_locked","_future","_release",
 }
 -- v20.18.5: "BreakEvent"/"DarknessPart.Event" are runtime event objects, not
 -- dev scaffolding. tokens must be whole CamelCase/separator words; generic
@@ -6935,6 +6940,16 @@ function CrossSourceLinker.build(cold, badgeName, badgeDesc)
         addEv(lead, "badge", badgeName or "?", "mission text")
     end
 
+    -- 5.7) Quest tags — tag names matching a badge token.
+    for _, qt in ipairs(cold.questTags or {}) do
+        local lead = newLead(string.format(
+            "Tag `%s` (%d objects, e.g. %s). These are the quest interactables — interact with them.",
+            qt.tag, qt.count, qt.sample),
+            { bonus = 700, tokenOverlap = 2, confidence = "high" })
+        addEv(lead, "tag", qt.tag, tostring(qt.count) .. " objects")
+        addEv(lead, "workspace", qt.sample, "tagged")
+    end
+
     -- 6) Causal pair × token ------------------------------------------------
     local causalList = {}
     for _, rec in pairs(QIE.causal or {}) do causalList[#causalList + 1] = rec end
@@ -7557,11 +7572,15 @@ function QIE.coldInference(badgeId, scripts, badgeDesc, badgeName)
                             :gsub("^%s+", ""):gsub("%s+$", "")
                         if #txt >= 12 and #txt <= 140 and not seen[txt] then
                             local low = txt:lower()
-                            if low:find("mission") or low:find("escape") or low:find("objective")
-                               or low:find("complete the") or low:find("collect the")
-                               or low:find("defeat") or low:find("deliver") or low:find("survive")
-                               or low:find("reach the") or low:find("steal the")
-                               or low:find("break out") or low:find("find the") then
+                            -- v20.26.10: require real mission phrasing, not UI
+                            -- button labels ("Select Delivery", "Truck Deliveries").
+                            local imperative = low:find("escape the") or low:find("complete the")
+                                or low:find("collect the") or low:find("defeat ")
+                                or low:find("deliver the") or low:find("steal the")
+                                or low:find("find the") or low:find("reach the")
+                                or low:find("break out") or low:find("survive ")
+                            if low:find("mission") or low:find("objective")
+                               or (imperative and #txt >= 20) then
                                 seen[txt] = true
                                 table.insert(uiPhrases, txt)
                                 if #uiPhrases >= 8 then break end
@@ -7569,6 +7588,34 @@ function QIE.coldInference(badgeId, scripts, badgeDesc, badgeName)
                         end
                     end
                 end
+            end
+        end
+    end
+
+    -- v20.26.10: quest tags — CollectionService tag names matching a badge
+    -- token ("Lockpick Interactable" for lockpick, "Dealer" for dealer).
+    local questTags = {}
+    do
+        local seenT = {}
+        local okT, tags = pcall(function() return CollectionService:GetTags() end)
+        if okT and type(tags) == "table" then
+            for _, tag in ipairs(tags) do
+                local low = tostring(tag):lower()
+                local matched = false
+                for tok in pairs(anchorTokens) do
+                    if #tok >= 4 and low:find(tok, 1, true) then matched = true; break end
+                end
+                if matched and not seenT[tag] then
+                    local insts = CollectionService:GetTagged(tag)
+                    if insts and #insts > 0 then
+                        seenT[tag] = true
+                        questTags[#questTags + 1] = {
+                            tag = tag, count = #insts,
+                            sample = insts[1]:GetFullName(),
+                        }
+                    end
+                end
+                if #questTags >= 6 then break end
             end
         end
     end
@@ -7720,6 +7767,7 @@ function QIE.coldInference(badgeId, scripts, badgeDesc, badgeName)
         extractedModules = extractedModules,
         linkedRemotes = linkedRemotes,
         uiPhrases = uiPhrases,
+        questTags = questTags,
         _anchorTokens = anchorTokens,
         _genericTokens = genericTokens,
     }

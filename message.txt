@@ -117,6 +117,10 @@
     v20.26.3: fix crash — _sharesBadgeToken iterated tokenize()'s ARRAY with
                pairs() and took #tok on a number. now handles list + set. this
                was latent until codeRelevant began calling it.
+    v20.26.4: literal-id award scripts and structural badge giver/hitbox
+               anchors lead the plan (bonus 2000/800); same-area anchor
+               fallback (Backrooms.*); narrative filler words (place/know/
+               there/sounds…) removed from relevance tokens.
 --]]
 
 local HttpService      = game:GetService("HttpService")
@@ -135,7 +139,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.26.3"
+local ANALYZER_VERSION = "v20.26.4"
 
 -- v20.18.4: generic badge words must not drive matching. "event" alone matched
 -- 60 BreakEvent/DarknessPart props and 10 remotes on the RB Battles badge.
@@ -4355,6 +4359,12 @@ local R_STOP_WORDS = {
     ["head"]=1,["torso"]=1,["humanoid"]=1,["root"]=1,["hand"]=1,
     ["hands"]=1,["foot"]=1,["feet"]=1,["upper"]=1,["lower"]=1,
     ["shoulder"]=1,["neck"]=1,["hip"]=1,["hips"]=1,
+    -- v20.26.4: narrative filler that produced false anchors (Restaurant.place)
+    ["place"]=1,["something"]=1,["know"]=1,["sounds"]=1,["sound"]=1,
+    ["understand"]=1,["gotta"]=1,["massive"]=1,["there"]=1,["here"]=1,
+    ["again"]=1,["thing"]=1,["things"]=1,["really"]=1,["think"]=1,
+    ["look"]=1,["looks"]=1,["said"]=1,["just"]=1,["like"]=1,["some"]=1,
+    ["very"]=1,["way"]=1,["its"]=1,
 }
 
 function BadgeRelevance.isNoise(text)
@@ -6604,6 +6614,67 @@ function CrossSourceLinker.build(cold, badgeName, badgeDesc)
                 ref = tostring(ref or "?"):sub(1, 90),
                 value = value and tostring(value):sub(1, 60) or nil,
             }
+        end
+    end
+
+    -- 0) LITERAL-ID AWARD SCRIPT — a client script that checks THIS badge id
+    -- and awards on success. The most direct evidence a client can hold.
+    for _, h in ipairs(cold._scriptHits or {}) do
+        local cond = h.condition
+        local lead = newLead(string.format(
+            "%s checks this badge id directly%s. Reach that code path — it is the client-side award trigger.",
+            tostring(h.path or "?"),
+            cond and (" (guard: `if " .. tostring(cond):sub(1, 120) .. " then <award>`)") or ""),
+            { bonus = 2000, gcRef = true, confidence = "high" })
+        addEv(lead, "code", h.path or "?", "UserHasBadgeAsync(this badge id)")
+        if cond then addEv(lead, "guard", h.path or "?", cond:sub(1, 70)) end
+        -- attach a badge giver/hitbox anchor if present
+        for _, a in ipairs(cold.locationAnchors or {}) do
+            local lp = tostring(a.path or ""):lower()
+            if lp:find("badgegiver", 1, true) or lp:find("badgehitbox", 1, true) then
+                addEv(lead, "workspace", a.path, "badge giver/hitbox")
+                if a.pos then
+                    lead.action = lead.action .. string.format(
+                        " Then use %s at (%.0f, %.0f, %.0f).", a.path, a.pos.X, a.pos.Y, a.pos.Z)
+                    lead.locMatch = 1
+                end
+                break
+            end
+        end
+        -- fall back to an anchor in the same area folder (Backrooms.*)
+        if not lead.locMatch then
+            local folder = tostring(h.path or ""):match("^Workspace%.([^%.]+)")
+            if folder then
+                local fl = folder:lower()
+                for _, a in ipairs(cold.locationAnchors or {}) do
+                    local lp = tostring(a.path or ""):lower()
+                    if a.pos and lp:find(fl, 1, true)
+                       and (lp:find("badge", 1, true) or lp:find("hitbox", 1, true)) then
+                        addEv(lead, "workspace", a.path, "same area as award script")
+                        lead.action = lead.action .. string.format(
+                            " Same-area anchor: %s at (%.0f, %.0f, %.0f).",
+                            a.path, a.pos.X, a.pos.Y, a.pos.Z)
+                        lead.locMatch = 1
+                        break
+                    end
+                end
+            end
+        end
+        break
+    end
+
+    -- 0.5) structural badge giver/hitbox (name is explicit, token-independent)
+    local emittedGiver = 0
+    for _, a in ipairs(cold.locationAnchors or {}) do
+        if emittedGiver >= 2 then break end
+        local lp = tostring(a.path or ""):lower()
+        if a.pos and (lp:find("badgegiver", 1, true) or lp:find("badgehitbox", 1, true)) then
+            local lead = newLead(string.format(
+                "Structural badge anchor: %s at (%.0f, %.0f, %.0f) — the name says it grants the badge. Touch it.",
+                a.path, a.pos.X, a.pos.Y, a.pos.Z),
+                { bonus = 800, locMatch = true, confidence = "high" })
+            addEv(lead, "workspace", a.path, "badge giver/hitbox")
+            emittedGiver = emittedGiver + 1
         end
     end
 
@@ -20481,6 +20552,11 @@ local function buildGui()
                 -- v20.25.0: hand the corroborated prereq hits to the linker so it
                 -- can contextualize the chain (name + quest type), not just "badge X".
                 cold._prereqHits = prereqHits or {}
+                -- v20.26.4: hand the literal-id script hits + award triggers to
+                -- the linker. These are the most direct evidence a client can
+                -- hold: a script that checks THIS badge id and awards on success.
+                cold._scriptHits = scriptHits or {}
+                cold._awardTriggers = triggers or {}
                 setProgress(1, "formatting report...")
             end
 

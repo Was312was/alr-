@@ -148,6 +148,9 @@
     v20.26.11: HD Admin / CommandBox UI text excluded from mission leads;
                question-like world signs print in full (220 chars) instead of
                truncating puzzle math/prompts.
+    v20.26.12: phrase hints ("the code is X", "password is X", "answer is X")
+               become rank-1 leads with the extracted value; character body/
+               shirt text no longer counted as a map code.
 --]]
 
 local HttpService      = game:GetService("HttpService")
@@ -166,7 +169,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.26.11"
+local ANALYZER_VERSION = "v20.26.12"
 
 -- v20.18.4: generic badge words must not drive matching. "event" alone matched
 -- 60 BreakEvent/DarknessPart props and 10 remotes on the RB Battles badge.
@@ -5757,6 +5760,11 @@ function _isWorldTextNoise(txt, where)
     if w:find("nametag", 1, true) or w:find("name tag", 1, true)
        or w:find("overhead", 1, true) or w:find("healthbar", 1, true)
        or w:find("statusbar", 1, true) then return true end
+    -- v20.26.12: character body/shirt text is player data, not a map hint
+    if w:find(".torso.", 1, true) or w:find(".head.", 1, true)
+       or w:find(".humanoidrootpart.", 1, true) or w:find("humanoid", 1, true) then
+        return true
+    end
     -- countdown / clock placeholders
     if t:match("^%d+:%d%d$") or t:match("^%d+:%d%d:%d%d$") then return true end
     if t:match("^[%-%s:]+$") then return true end
@@ -7236,6 +7244,26 @@ function CrossSourceLinker.build(cold, badgeName, badgeDesc)
             if chainRemote then addEv(lead, "remote", chainRemote.path, "class-token remote") end
             if chainModule then addEv(lead, "module", chainModule.path, "extracted config") end
             if intentHit then addEv(lead, "intent", "server-intent", "class token") end
+        end
+    end
+
+    -- 11.9) Phrase hints — a rendered sign literally stating the code/answer.
+    for _, h in ipairs(cold.worldHints or {}) do
+        if h.kind == "gui-text" and h.text then
+            local t = tostring(h.text)
+            local val = t:match('[Tt]he code is%s*"([^"]+)"')
+                or t:match("[Tt]he code is%s*([%w_%-]+)")
+                or t:match('[Pp]assword is%s*"([^"]+)"')
+                or t:match('[Aa]nswer is%s*"([^"]+)"')
+                or t:match('[Cc]ode:%s*"?([%w_%-]+)"?')
+            if val and #val >= 3 and #val <= 40 then
+                local lead = newLead(string.format(
+                    "Sign at %s says %q → enter `%s` on the code input.",
+                    tostring(h.where or "?"):sub(1, 60), t:sub(1, 100), val),
+                    { bonus = 900, tokenOverlap = 1, confidence = "high" })
+                addEv(lead, "world-text", h.where or "?", t:sub(1, 100))
+                addEv(lead, "code", "extracted", val)
+            end
         end
     end
 

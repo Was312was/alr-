@@ -129,6 +129,10 @@
                ScavengerHunt rank 1 on Heart of Fire); admin/dev modules are
                hard-skipped; table-key mapping leads require an Output/Reward/
                Badge-style key; paused-vs-retired for recent event badges.
+    v20.26.7: mapping leads only from Recipe/Reward/Output-style tables (kills
+               mob-config NameTag keys); decorative props (particles, lights,
+               lamps, sounds, trees, wedges) can no longer be location leads;
+               per-second CollectionBookData/timestop causal noise filtered.
 --]]
 
 local HttpService      = game:GetService("HttpService")
@@ -147,7 +151,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.26.6"
+local ANALYZER_VERSION = "v20.26.7"
 
 -- v20.18.4: generic badge words must not drive matching. "event" alone matched
 -- 60 BreakEvent/DarknessPart props and 10 remotes on the RB Battles badge.
@@ -6759,7 +6763,16 @@ function CrossSourceLinker.build(cold, badgeName, badgeDesc)
         for i = 1, math.min(4, #scored) do
             local e = scored[i]
             local a = e.a
-            if a.pos then
+            local aLow = tostring(a.path or ""):lower()
+            -- v20.26.7: decorative props (particles/lights/lamps/sounds/trees)
+            -- are scenery, not interaction surfaces — never lead with them.
+            local decorative = aLow:find("particle", 1, true) or aLow:find("light", 1, true)
+                or aLow:find("lamp", 1, true) or aLow:find("sound", 1, true)
+                or aLow:find("decal", 1, true) or aLow:find("tree", 1, true)
+                or aLow:find("collision", 1, true) or aLow:find("wedge", 1, true)
+                or aLow:find("background", 1, true) or aLow:find("sparks", 1, true)
+                or aLow:find("smoke", 1, true)
+            if a.pos and not decorative then
                 if not bestAnchor then bestAnchor = a end
                 local lead = newLead(string.format(
                         "Go to %s at (%.0f, %.0f, %.0f) and interact with it (token-match ×%d).",
@@ -6895,7 +6908,11 @@ function CrossSourceLinker.build(cold, badgeName, badgeDesc)
         if shownCausal >= 3 then break end
         local pred, curr = tostring(rec.pred or "?"), tostring(rec.curr or "?")
         local th = math.max(tokenHits(pred), tokenHits(curr))
-        if th > 0 or (rec.count or 0) >= 3 then
+        -- v20.26.7: per-second attribute ticks (CollectionBookData / timestop
+        -- clocks) correlate with everything and are never the quest step.
+        local noisePair = pred:find("CollectionBookData", 1, true) or curr:find("CollectionBookData", 1, true)
+            or pred:find("Timestop", 1, true) or curr:find("Timestop", 1, true)
+        if not noisePair and (th > 0 or (rec.count or 0) >= 3) then
             local lead = newLead(string.format(
                 "Observed %s → %s ×%d. Reproduce it: do the first action and watch the second.",
                 pred:sub(1, 45), curr:sub(1, 45), rec.count or 0),
@@ -7006,16 +7023,21 @@ function CrossSourceLinker.build(cold, badgeName, badgeDesc)
         end
         local emittedRecipe = 0
         for _, tbl in ipairs(m.tables or {}) do
-            for _, e in ipairs(tbl.entries or {}) do
-                local th = tokenHits(e.value)
-                if th > 0 and emittedRecipe < 2 then
-                    local lead = newLead(string.format(
-                        "Config maps `%s` → `%s` in %s.%s. If the mechanic matches, use `%s` as the input (equip/submit/place).",
-                        e.key, e.value, mpath, tbl.name, e.key),
-                        { bonus = 500, tokenOverlap = th, confidence = "high" })
-                    addEv(lead, "module", mpath .. "." .. tbl.name, e.key .. "=" .. e.value)
-                    addEv(lead, "badge", badgeName or "?", "value token match")
-                    emittedRecipe = emittedRecipe + 1
+            -- only real mapping tables (Recipe/RewardMap/Output/...) may emit
+            -- leads; mob config tables named u42 etc. must not.
+            local isMapTable = _tmrInList(tostring(tbl.name or ""):lower(), TMR_TABLE_WORDS) ~= nil
+            if isMapTable then
+                for _, e in ipairs(tbl.entries or {}) do
+                    local th = tokenHits(e.value)
+                    if th > 0 and emittedRecipe < 2 then
+                        local lead = newLead(string.format(
+                            "Config maps `%s` → `%s` in %s.%s. If the mechanic matches, use `%s` as the input (equip/submit/place).",
+                            e.key, e.value, mpath, tbl.name, e.key),
+                            { bonus = 500, tokenOverlap = th, confidence = "high" })
+                        addEv(lead, "module", mpath .. "." .. tbl.name, e.key .. "=" .. e.value)
+                        addEv(lead, "badge", badgeName or "?", "value token match")
+                        emittedRecipe = emittedRecipe + 1
+                    end
                 end
             end
         end

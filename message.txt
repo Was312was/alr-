@@ -125,6 +125,10 @@
                skipped by the size cap); anchor×remote token fusion; DANCE/EMOTE
                class; code-shaped sign leads demoted when the badge is not
                code-related (stops shared sign codes outranking the real lead).
+    v20.26.6: award-module evidence must reference THIS badge id (fixes
+               ScavengerHunt rank 1 on Heart of Fire); admin/dev modules are
+               hard-skipped; table-key mapping leads require an Output/Reward/
+               Badge-style key; paused-vs-retired for recent event badges.
 --]]
 
 local HttpService      = game:GetService("HttpService")
@@ -143,7 +147,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.26.5"
+local ANALYZER_VERSION = "v20.26.6"
 
 -- v20.18.4: generic badge words must not drive matching. "event" alone matched
 -- 60 BreakEvent/DarknessPart props and 10 remotes on the RB Battles badge.
@@ -6302,6 +6306,10 @@ TMR_NOISE = {"admin","moderate","logger","analytics","telemetry","camera","local
 TMR_TABLE_WORDS = {"recipe","rewardmap","questconfig","itemtooutput","rewards","mapping","output","answers","validinputs","secretcode","answermap","codemap","keymap"}
 TMR_INTERACT_WORDS = {"prompt","interact","touch","click","activate","trigger"}
 
+-- v20.26.6: only keyPaths that look like real mappings may become leads.
+-- stops "NameTag = Ignis, Fire Dragon" from ranking as a mechanic.
+TMR_MAP_KEY_WORDS = {"output","reward","result","drop","badge","recipe","unlock","requirement","condition","map","item","give","grant"}
+
 -- v20.26.1: curated class expansion for badge tokens. "Bunboozled" must also
 -- match BurgerPart / Cauldron / Potion, not just the literal word. Deliberately
 -- excludes broad words (hidden/secret/key/code) that would flood matches.
@@ -6516,6 +6524,13 @@ function TargetedModuleReader.scan(ctx, maxModules, budgetMs)
                 score = score - 15
                 reasons[#reasons + 1] = "player-ui"
             end
+            -- v20.26.6: admin/moderation tooling is never the quest mechanic
+            if lowPath:find(".admin", 1, true) or lowPath:find("admin.", 1, true)
+               or lowPath:find("moderat", 1, true) or lowPath:find("devconsole", 1, true)
+               or lowPath:find("cmdr", 1, true) then
+                score = 0
+                reasons[#reasons + 1] = "admin-path"
+            end
 
             if score >= TargetedModuleReader.THRESHOLD then
                 scored[#scored + 1] = {
@@ -6542,9 +6557,15 @@ function TargetedModuleReader.scan(ctx, maxModules, budgetMs)
             local tableKeys = {}
             if type(ret) == "table" then _tmrFlatten(ret, tableKeys, "", 1, {}) end
             local consts = _tmrStrings(src)
-            local award = src:find("AwardBadge", 1, true) or src:find("BadgeService", 1, true)
+            local hasAward = src:find("AwardBadge", 1, true) ~= nil
+            -- v20.26.6: only count AwardBadge as THIS badge's award function when
+            -- the module also references this badge's numeric id. Otherwise it is
+            -- some other quest's award call and must not lead the plan.
+            local idStr = ctx.badgeId and tostring(ctx.badgeId) or nil
+            local mentionsId = idStr and src:find(idStr, 1, true) ~= nil
+            local awardHere = hasAward and mentionsId
             local guard
-            if award then
+            if hasAward then
                 local pos = src:find("AwardBadge", 1, true)
                 if pos then guard = _enclosingIf(src, pos) end
             end
@@ -6556,7 +6577,9 @@ function TargetedModuleReader.scan(ctx, maxModules, budgetMs)
                 tableKeys = tableKeys,
                 stringConstants = consts,
                 matchedTokens = cand.matched,
-                awardBadgePresent = award and true or false,
+                awardBadgePresent = awardHere and true or false,
+                awardOtherBadge = (hasAward and not mentionsId) and true or false,
+                mentionsBadgeId = mentionsId and true or false,
                 guardCondition = guard,
                 evidenceReasons = cand.reasons,
                 tables = _tmrExtractTables(src),
@@ -7002,8 +7025,13 @@ function CrossSourceLinker.build(cold, badgeName, badgeDesc)
         local emittedKey = 0
         for _, k in ipairs(m.tableKeys or {}) do
             if emittedKey >= 2 then break end
+            local kp = tostring(k.keyPath or ""):lower()
+            local isMapKey = false
+            for _, w in ipairs(TMR_MAP_KEY_WORDS) do
+                if kp:find(w, 1, true) then isMapKey = true; break end
+            end
             local th = tokenHits(k.value)
-            if th > 0 and #tostring(k.value) >= 3 then
+            if isMapKey and th > 0 and #tostring(k.value) >= 3 then
                 local lead = newLead(string.format(
                     "Module %s exposes `%s` = `%s`. If that is the mechanic, use `%s` as the input.",
                     mpath, k.keyPath, k.value, k.value),
@@ -7413,6 +7441,7 @@ function QIE.coldInference(badgeId, scripts, badgeDesc, badgeName)
             badgeName = badgeName,
             badgeDesc = badgeDesc,
             staticSites = staticSites,
+            badgeId = badgeId,
         }, 8, 3000)
     end)
 
@@ -19803,6 +19832,22 @@ local function buildGui()
                 end
             end
         end
+        -- v20.26.6: recent event/round badges are DISABLED between windows, not
+        -- permanently retired. Reclassify so Gift Hunt badges aren't written off.
+        local isPaused = false
+        do
+            if _wkBadge.enabled == false and isRetired then
+                local cy, cm, cd = tostring(_wkBadge.created or ""):match("^(%d%d%d%d)-(%d%d)-(%d%d)")
+                if cy then
+                    local createdEpoch = os.time({ year=tonumber(cy), month=tonumber(cm), day=tonumber(cd), hour=0 })
+                    local daysSinceCreated = math.floor((os.time() - createdEpoch) / 86400)
+                    if (_wkBadge.awardedCount or 0) > 0 and daysSinceCreated < 180 then
+                        isPaused = true
+                        isRetired = false
+                    end
+                end
+            end
+        end
         local step = 0
         local function wstep(txt)
             step = step + 1
@@ -19823,6 +19868,17 @@ local function buildGui()
                 _wkBadge.awardedCount or 0))
             push("      below for archaeology only — don't waste time on the walkthrough.")
             push("")
+        elseif isPaused then
+            push("")
+            push("   ⏸ DISABLED — not currently awardable (event/round badge).")
+            push("")
+            push("      · enabled=false on roblox site (event window closed)")
+            push(string.format("      · %d players earned it during the event", _wkBadge.awardedCount or 0))
+            push("      · it may re-open when the event/round returns — keep this route ready")
+            push("")
+            if prereqStrong > 0 then
+                wstep(string.format("earn %d prerequisite badge(s) first — see list above.", prereqStrong))
+            end
         elseif prereqStrong > 0 then
             wstep(string.format("earn %d prerequisite badge(s) first — see list above.", prereqStrong))
         end
@@ -20747,6 +20803,8 @@ local function buildGui()
                     if m.awardBadgePresent then
                         push(string.format("        └ awardBadgePresent = true%s",
                             m.guardCondition and (" (guard: " .. tostring(m.guardCondition):sub(1, 80) .. ")") or ""))
+                    elseif m.awardOtherBadge then
+                        push("        └ contains AwardBadge for a DIFFERENT badge (id not referenced)")
                     elseif shownLine == 0 then
                         local sk = 0
                         for _, k in ipairs(m.tableKeys or {}) do

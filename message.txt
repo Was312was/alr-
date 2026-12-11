@@ -145,6 +145,9 @@
                matching a badge token ("Lockpick Interactable", "Dealer") become
                leads; StartTime/EndTime timestamps no longer flagged as release
                flags.
+    v20.26.11: HD Admin / CommandBox UI text excluded from mission leads;
+               question-like world signs print in full (220 chars) instead of
+               truncating puzzle math/prompts.
 --]]
 
 local HttpService      = game:GetService("HttpService")
@@ -163,7 +166,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.26.10"
+local ANALYZER_VERSION = "v20.26.11"
 
 -- v20.18.4: generic badge words must not drive matching. "event" alone matched
 -- 60 BreakEvent/DarknessPart props and 10 remotes on the RB Battles badge.
@@ -5710,7 +5713,7 @@ end
 -- letters show up with coordinates. Read-only; no instance is modified.
 -- (globals, not locals — main-chunk local registers are near the 200 limit)
 WORLD_TEXT_MAX = 200
-WORLD_TEXT_MAX_LEN = 160
+WORLD_TEXT_MAX_LEN = 220
 
 -- Walk parents until a BasePart (or a Gui's Adornee) supplies a position.
 function _guiWorldPos(gui)
@@ -7565,7 +7568,11 @@ function QIE.coldInference(badgeId, scripts, badgeDesc, badgeName)
         if pg then
             local seen = {}
             for _, d in ipairs(pg:GetDescendants()) do
-                if d:IsA("TextLabel") or d:IsA("TextButton") then
+                local fullLow = d:GetFullName():lower()
+                if (d:IsA("TextLabel") or d:IsA("TextButton"))
+                   and not fullLow:find("hd admin", 1, true)
+                   and not fullLow:find("commandbox", 1, true)
+                   and not fullLow:find("cmdr", 1, true) then
                     local okT, raw = pcall(function() return d.Text end)
                     if okT and type(raw) == "string" then
                         local txt = raw:gsub("<[^>]->", ""):gsub("%s+", " ")
@@ -21372,8 +21379,14 @@ local function buildGui()
                             posStr = string.format("@(%.0f,%.0f,%.0f)  ",
                                 s.pos.X, s.pos.Y, s.pos.Z)
                         end
+                        -- question-like signs (puzzles) print in full
+                        local stxt = tostring(s.text)
+                        local slow = stxt:lower()
+                        local qlim = (slow:find("?", 1, true) or slow:find("what is", 1, true)
+                            or slow:find("integral", 1, true) or slow:find("solve", 1, true))
+                            and 220 or 90
                         push(string.format("      · %q  %s×%d  [%s]  %s",
-                            tostring(s.text):sub(1, 80), posStr, s.count or 1,
+                            stxt:sub(1, qlim), posStr, s.count or 1,
                             s.tag or "?", tostring(s.where or "?"):sub(1, 70)))
                     end
                     if #signs > 18 then

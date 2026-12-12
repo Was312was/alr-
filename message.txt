@@ -223,6 +223,9 @@
                cache), so every badge in the game — disabled included — shows
                up immediately; script/instance/module ids are merged afterwards
                and the hunter reuses that pass instead of refetching.
+    v20.34.0: world-hint scan ignores user-generated content (pets, snowmen,
+               lockers, dorm rooms) and identity attributes (Owner, NextDrop,
+               …) — player names and drop timestamps were ranked as passcodes.
 --]]
 
 local HttpService      = game:GetService("HttpService")
@@ -241,7 +244,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.33.0"
+local ANALYZER_VERSION = "v20.34.0"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -5768,6 +5771,19 @@ local QUESTY_ATTR_KEYS = {
     "riddle","phrase","password","token","seed","challenge","solution",
 }
 
+-- v20.34.0: user-generated content (pets, snowmen, lockers, dorm rooms) is
+-- named after players and owned via attributes — never a passcode. These were
+-- flooding the ranked codes with usernames and drop timestamps.
+local UGC_PATH_NOISE = {
+    ".pets.", ".snowmen.", ".snowman.", ".lockers.", ".locker.",
+    ".dorms.", ".houses.", ".plots.", ".plotitems.",
+}
+local NON_CODE_ATTRS = {
+    owner = true, ownerid = true, nextdrop = true, droptime = true,
+    createdat = true, updatedat = true, timestamp = true, userid = true,
+    playerid = true, creatorid = true, placeid = true, universeid = true,
+}
+
 local _NON_CODE_IDENT = {
     humanoidrootpart = true, humanoid = true, basepart = true, part = true,
     meshpart = true, model = true, unionoperation = true, accessory = true,
@@ -6029,11 +6045,18 @@ function WorldHintScanner.scan(opts)
                 if d:IsA("BasePart") or d:IsA("Model") or d:IsA("Folder") then
                     local shape = _codeShape(d.Name)
                     if shape then
-                        push({
-                            kind = "name-code", shape = shape, name = d.Name,
-                            class = cls, where = d:GetFullName(),
-                            pos = d:IsA("BasePart") and d.Position or nil,
-                        })
+                        local lp = d:GetFullName():lower()
+                        local ugc = false
+                        for _, seg in ipairs(UGC_PATH_NOISE) do
+                            if lp:find(seg, 1, true) then ugc = true; break end
+                        end
+                        if not ugc then
+                            push({
+                                kind = "name-code", shape = shape, name = d.Name,
+                                class = cls, where = d:GetFullName(),
+                                pos = d:IsA("BasePart") and d.Position or nil,
+                            })
+                        end
                     end
                 end
 
@@ -6061,7 +6084,8 @@ function WorldHintScanner.scan(opts)
                                 or kLow:find("speed", 1, true) ~= nil
                                 or kLow == "arenaid"
                                 or kLow:find("reimportid", 1, true) ~= nil
-                            if (isQuestKey or shape) and not IDENTITY_ATTR[kLow] and not engineAttr then
+                            if (isQuestKey or shape) and not IDENTITY_ATTR[kLow]
+                               and not NON_CODE_ATTRS[kLow] and not engineAttr then
                                 push({
                                     kind = "attribute", attr = tostring(k):sub(1, 40),
                                     value = vStr:sub(1, 120), shape = shape,

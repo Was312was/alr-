@@ -179,12 +179,10 @@
     v20.27.9: SUBTLE ESP no longer needs a prior scan — it resolves scan paths
                when present, otherwise live-scans nearby invisible parts /
                prompts / click detectors and highlights the real instances.
-    v20.28.0: EventBadgeHunter — one-click "HUNT EVENT BADGES" scans
-               game.GameId, paginates every public badge, mines hidden badge
-               IDs from scripts, and scores candidates by STRUCTURAL shape
-               (age / awards / enabled / icon recency / creation batches),
-               never by hardcoded event names. Ranked rows land in the badge
-               list, so a row click feeds the normal Deep Analyze flow.
+    v20.28.0: EventBadgeHunter — scores every badge in game.GameId by
+               STRUCTURAL shape (age / awards / enabled / icon recency /
+               creation batches), never by hardcoded event names. Initially
+               wired to its own button; see v20.30.0.
     v20.28.1: hunter — icon recency uses the universe's 90th-percentile icon
                asset instead of a % of max (no more +25 on every badge), hidden
                IDs from scripts are filtered to this universe, and a warning
@@ -200,6 +198,10 @@
     v20.29.1: hunter reports a HIDDEN/DISABLED section instead of silently
                dropping already-awarded hidden badges, shows updated age per
                candidate, and queues hidden rows into the badge list too.
+    v20.30.0: the hunter is folded into the existing badge finder — DEEP
+               AUTO-DISCOVER now finishes by scoring the merged badge set for
+               staged events and appending the hunter report. No extra button;
+               EventBadgeHunter.scan() stays callable headless.
 --]]
 
 local HttpService      = game:GetService("HttpService")
@@ -218,7 +220,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.29.1"
+local ANALYZER_VERSION = "v20.30.0"
 
 -- v20.27.4: LITE_MODE skips the two native-risk passes (script decompile and
 -- GC scanning). Auto-enabled on very large maps; override with _G.BA_LITE=false.
@@ -9372,6 +9374,7 @@ function EventBadgeHunter.scan(opts)
         task.wait(0.1)
     until not cursor or pages >= 30 or #all >= EventBadgeHunter.MAX_BADGES
     report.totalBadges = #all
+    if opts.onProgress then pcall(opts.onProgress, "public list", #all) end
 
     -- 2) icon recency threshold (self-calibrating from this universe)
     -- Asset IDs are monotonic, so the newest icons sit at the top of the range.
@@ -9504,7 +9507,7 @@ function EventBadgeHunter.scan(opts)
     -- 3b) fold in badges the existing on-load hidden finder already surfaced
     -- (inventory + script/instance/module ids + neighbor-id sweep). Without
     -- this the hunter would ignore everything the badge list already knows.
-    if type(opts.known) == "table" then
+    if type(opts.known) == "table" and #all > 0 then
         local folded = 0
         for _, b in ipairs(opts.known) do
             if folded >= 300 then break end
@@ -9528,6 +9531,7 @@ function EventBadgeHunter.scan(opts)
             "no hidden badges surfaced (public list omits disabled badges; " ..
             "scripts and the Rolimon's index had nothing verifiable)"
     end
+    if opts.onProgress then pcall(opts.onProgress, "hidden mined", report.hiddenCount) end
 
     -- 4) normalize + score (structural only)
     local candidates = {}
@@ -9655,6 +9659,7 @@ function EventBadgeHunter.scan(opts)
 
     table.sort(candidates, function(a, b) return a.score > b.score end)
     report.candidates = candidates
+    if opts.onProgress then pcall(opts.onProgress, "scored", #candidates) end
     return report
 end
 
@@ -11577,7 +11582,6 @@ local function buildGui()
     local graphBtn   = makeAction("badge graph", 90, C.panel3)
     local copyBtn    = makeAction("📋 COPY ALL LOG", 140, C.accent)
     local copyBusy = false
-    local huntBtn    = makeAction("🎯 HUNT EVENT BADGES", 150, C.warn)
     local moreBtn    = makeAction("⋯ MORE", 70, C.panel3)
 
     -- OVERFLOW ROW (hidden behind MORE toggle) · kept minimal on purpose
@@ -11972,47 +11976,6 @@ local function buildGui()
     end
     search:GetPropertyChangedSignal("Text"):Connect(refresh)
 
-    -- v20.28.0: EVENT BADGE HUNTER — one click scans game.GameId, mines hidden
-    -- badge IDs from scripts, scores by structural shape, and deposits the
-    -- ranked candidates into the badge list so a row click loads deep analyze.
-    huntBtn.MouseButton1Click:Connect(function()
-        if huntBtn:GetAttribute("running") then return end
-        huntBtn:SetAttribute("running", true)
-        huntBtn.Text = "⏳ HUNTING…"
-        detailText.Text = "🎯 scanning universe badges + mining hidden IDs…"
-        task.spawn(function()
-            local ok, report = pcall(function() return EventBadgeHunter.scan({ known = allBadges }) end)
-            if not ok or type(report) ~= "table" then
-                huntBtn:SetAttribute("running", false)
-                huntBtn.Text = "🎯 HUNT EVENT BADGES"
-                detailText.Text = "🎯 hunt failed: " .. tostring(report)
-                return
-            end
-            local txt = EventBadgeHunter.formatReport(report)
-            local inserted = 0
-            for _, c in ipairs(report.candidates or {}) do
-                if inserted >= 80 then break end
-                if c.classification == "STAGED_EVENT" or c.classification == "ACTIVE_UNUSED"
-                   or c.classification == "RECENT_LIVE" or c.classification == "HIDDEN_DISABLED" then
-                    local okAdd = pcall(function()
-                        addBadgeToList({
-                            id = c.badgeId, name = c.name, description = c.description,
-                            awardedCount = c.awardCount, winRate = 0,
-                            enabled = c.enabled, created = c.created,
-                            hidden = c.hidden,
-                        })
-                    end)
-                    if okAdd then inserted = inserted + 1 end
-                end
-            end
-            pcall(refresh)
-            huntBtn:SetAttribute("running", false)
-            huntBtn.Text = "🎯 HUNT EVENT BADGES"
-            detailText.Text = txt .. string.format(
-                "\n\nadded %d candidate(s) to the badge list — click a row, then DEEP ANALYZE.", inserted)
-        end)
-    end)
-
     addBtn.MouseButton1Click:Connect(function()
         local id = tonumber(hiddenInput.Text)
         if not id then detailText.Text = "paste a numeric badge id first."; return end
@@ -12127,6 +12090,42 @@ local function buildGui()
             end
             refresh()
 
+            -- v20.30.0: staged-badge hunting is now part of the badge finder
+            -- (no separate button). It scores the freshly merged badge set by
+            -- structural shape and queues the interesting rows.
+            detailText.Text = "DEEP DISCOVER: scoring for staged event badges..."
+            local huntText, huntStaged, huntHidden, huntAdded = nil, 0, 0, 0
+            local huntOk, huntReport = pcall(function()
+                return EventBadgeHunter.scan({
+                    known = allBadges,
+                    onProgress = function(stage, n)
+                        detailText.Text = ("DEEP DISCOVER: hunting — %s (%d)"):format(stage, n)
+                    end,
+                })
+            end)
+            if huntOk and type(huntReport) == "table" then
+                for _, c in ipairs(huntReport.candidates or {}) do
+                    if c.classification == "STAGED_EVENT" then huntStaged = huntStaged + 1 end
+                    if c.classification == "HIDDEN_DISABLED" then huntHidden = huntHidden + 1 end
+                    if huntAdded < 80 and c.classification ~= "NOISE"
+                       and c.classification ~= "SHELVED" then
+                        local okAdd = pcall(function()
+                            addBadgeToList({
+                                id = c.badgeId, name = c.name, description = c.description,
+                                awardedCount = c.awardCount, winRate = 0,
+                                enabled = c.enabled, created = c.created,
+                                hidden = c.hidden,
+                            })
+                        end)
+                        if okAdd then huntAdded = huntAdded + 1 end
+                    end
+                end
+                pcall(refresh)
+                huntText = EventBadgeHunter.formatReport(huntReport)
+            else
+                huntText = "=== EVENT HUNT ===\nscoring failed: " .. tostring(huntReport)
+            end
+
             local out = {
                 "=== DEEP AUTO-DISCOVER DONE ===",
                 ("sources — scripts: %d, instances: %d, modules: %d"):format(
@@ -12144,6 +12143,10 @@ local function buildGui()
                 "  • in a sub-place not loaded here (teleport, re-run)",
                 "  • fetched from a dev server at runtime (watch network, not scripts)",
                 "  • fully server-authoritative with no client-side reference ever",
+                "",
+                huntText or "",
+                ("hunter: %d staged · %d hidden/disabled · %d row(s) queued into the badge list.")
+                    :format(huntStaged, huntHidden, huntAdded),
             }
             detailText.Text = table.concat(out, "\n")
         end)

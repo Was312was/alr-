@@ -204,10 +204,12 @@
                EventBadgeHunter.scan() stays callable headless.
     v20.30.1: discover passes its script-pass results into the hunter
                (opts.scriptIds), so the fold-in costs no second decompile pass.
-    v20.31.0: quest-noun matching is word/CamelCase-boundary aware. The old
+    v20.31.0: quest-noun matching only accepts word / CamelCase starts. The old
                substring test tagged Workspace.OldLobby.FloorBlocker as
                "quest-named:orb" (floorBlocker contains "orb"), flooding the
-               report with fake leads on structural geometry.
+               report with fake leads; Keypad/SecretOrb still match.
+    v20.31.1: refined to start-boundary only, so compound names like Keypad,
+               Keycard and SecretOrb keep matching.
 --]]
 
 local HttpService      = game:GetService("HttpService")
@@ -226,7 +228,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.31.0"
+local ANALYZER_VERSION = "v20.31.1"
 
 -- v20.27.4: LITE_MODE skips the two native-risk passes (script decompile and
 -- GC scanning). Auto-enabled on very large maps; override with _G.BA_LITE=false.
@@ -4193,23 +4195,18 @@ local QUESTY_REMOTE = {
 function _containsAny(nameLower, list, origName)
     for _, w in ipairs(list) do
         if origName then
-            -- v20.31.0: word/CamelCase-boundary match. "orb" must not match
-            -- "FloorBlocker" (the old substring test flagged every blocker as
-            -- a quest orb). A hit is valid when it starts at a non-letter or
-            -- an uppercase letter in the original name, and ends at a
-            -- non-letter or before an uppercase letter.
+            -- v20.31.0: match only at a word / CamelCase boundary. "orb" must
+            -- not match mid-word in "FloorBlocker" (old substring test flagged
+            -- every blocker as a quest orb), while "Keypad" still matches
+            -- "key" and "SecretOrb" still matches "orb".
             local pos = 1
             while true do
                 local p = nameLower:find(w, pos, true)
                 if not p then break end
-                local last = p + #w - 1
                 local before = p > 1 and nameLower:sub(p - 1, p - 1) or ""
-                local after = nameLower:sub(last + 1, last + 1)
                 local okStart = (before == "") or not before:match("%a")
-                local okEnd = (after == "") or not after:match("%a")
                 if not okStart and origName:sub(p, p):match("%u") then okStart = true end
-                if not okEnd and origName:sub(last + 1, last + 1):match("%u") then okEnd = true end
-                if okStart and okEnd then return w end
+                if okStart then return w end
                 pos = p + 1
             end
         elseif nameLower:find(w, 1, true) then

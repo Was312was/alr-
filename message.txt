@@ -242,6 +242,9 @@
     v20.37.1: "TRANSFER-DATA" teleport candidates require a real TeleportService
                call and skip admin consoles (Cmdr registered a
                SetTeleportSetting command and looked like a subplace bypass).
+    v20.38.0: location anchors cap at 4 per token and in-place portals cap at 3
+               per part name — "girl" matched every ITGIRLCHANDELIER mesh and
+               one CLOSET model filled the portal list with 30 copies.
 --]]
 
 local HttpService      = game:GetService("HttpService")
@@ -260,7 +263,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.37.1"
+local ANALYZER_VERSION = "v20.38.0"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -7837,13 +7840,18 @@ function QIE.coldInference(badgeId, scripts, badgeDesc, badgeName)
         -- v20.26.8: use specificity-filtered tokens (not "tower" in a tower game).
         if next(anchorTokens) then
             local n = 0
+            -- v20.38.0: cap anchors per token. "girl" matched dozens of
+            -- ITGIRLCHANDELIER meshes and buried every other lead.
+            local perTok = {}
             for _, d in ipairs(workspaceDescendants()) do
                 n = n + 1
                 if n > 60000 or #locationAnchors >= 120 then break end
                 if d:IsA("BasePart") then
                     local low = d.Name:lower()
                     for tok in pairs(anchorTokens) do
-                        if #tok >= 4 and _containsAny(low, { tok }, d.Name) then
+                        if #tok >= 4 and (perTok[tok] or 0) < 4
+                           and _containsAny(low, { tok }, d.Name) then
+                            perTok[tok] = (perTok[tok] or 0) + 1
                             addAnchor(d:GetFullName(), d.Position, "token-part")
                             break
                         end
@@ -10910,6 +10918,9 @@ function scanInPlacePortals(scripts, cancelled)
     local seen = {}
     local MAX_SCAN = 20000
     local n = 0
+    -- v20.38.0: max 3 portals per distinct part name. One "CLOSET" model has
+    -- 30 mesh parts, all touchable, all named the same — they filled the list.
+    local nameCount = {}
 
     -- PASS A: name-based scan over Workspace parts
     for _, d in ipairs(workspaceDescendants()) do
@@ -10927,7 +10938,9 @@ function scanInPlacePortals(scripts, cancelled)
                 local hasProx = d:FindFirstChildOfClass("ProximityPrompt") ~= nil
                 local hasClick = d:FindFirstChildOfClass("ClickDetector") ~= nil
                 local touchable = d.CanTouch
-                if hasProx or hasClick or touchable then
+                if (hasProx or hasClick or touchable)
+                   and (nameCount[d.Name:lower()] or 0) < 3 then
+                    nameCount[d.Name:lower()] = (nameCount[d.Name:lower()] or 0) + 1
                     seen[d] = true
                     local promptText = ""
                     local pp = d:FindFirstChildOfClass("ProximityPrompt")

@@ -169,6 +169,8 @@
                instances; override with _G.BA_LITE=false.
     v20.27.5: linked-remote matching ignores generic words (quest/claim/event/
                item…), removing the QuestWall ×10 noise block.
+    v20.27.6: ESP COORDS now marks the latest scan's anchors (was hardcoded to
+               World // Zero coords, so it showed nothing in other games).
 --]]
 
 local HttpService      = game:GetService("HttpService")
@@ -187,11 +189,14 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.27.5"
+local ANALYZER_VERSION = "v20.27.6"
 
 -- v20.27.4: LITE_MODE skips the two native-risk passes (script decompile and
 -- GC scanning). Auto-enabled on very large maps; override with _G.BA_LITE=false.
 LITE_MODE = (_G.BA_LITE == true)
+
+-- v20.27.6: latest scan anchors for the ESP COORDS button (was hardcoded WZ).
+LAST_COORD_ANCHORS = {}
 
 -- v20.18.4: generic badge words must not drive matching. "event" alone matched
 -- 60 BreakEvent/DarknessPart props and 10 remotes on the RB Battles badge.
@@ -12223,7 +12228,8 @@ local function buildGui()
             if type(c) == "table" and c.X then p = c end
             if type(c) == "table" and c.pos and c.pos.X then p = c.pos end
             if p then
-                coordEspMark(p, (labelPrefix or "ESP") .. " #" .. i, color)
+                local lbl = (type(c) == "table" and c.label) or ((labelPrefix or "ESP") .. " #" .. i)
+                coordEspMark(p, lbl, color)
             end
         end
         detailText.Text = string.format("📍 Coord ESP · %d markers placed", #coordEspModels)
@@ -21060,6 +21066,25 @@ local function buildGui()
                 -- hold: a script that checks THIS badge id and awards on success.
                 cold._scriptHits = scriptHits or {}
                 cold._awardTriggers = triggers or {}
+                -- v20.27.6: feed ESP COORDS from THIS scan, not hardcoded WZ.
+                do
+                    local list, seen = {}, {}
+                    local function addC(pos, label)
+                        if not pos or not pos.X then return end
+                        local key = string.format("%d,%d,%d",
+                            math.floor(pos.X / 4), math.floor(pos.Y / 4), math.floor(pos.Z / 4))
+                        if seen[key] then return end
+                        seen[key] = true
+                        list[#list + 1] = { pos = pos, label = tostring(label or "?"):sub(1, 24) }
+                    end
+                    for _, a in ipairs(cold.locationAnchors or {}) do
+                        addC(a.pos, a.name or a.path)
+                    end
+                    for _, h in ipairs(hints or {}) do
+                        if h.pos then addC(h.pos, h.path) end
+                    end
+                    if #list > 0 then LAST_COORD_ANCHORS = list end
+                end
                 setProgress(1, "formatting report...")
             end
 
@@ -22487,7 +22512,11 @@ local function buildGui()
     end)
 
     coordBtn.MouseButton1Click:Connect(function()
-        -- World // Zero · Heart of Fire (2124728600) coords from last scan
+        if LAST_COORD_ANCHORS and #LAST_COORD_ANCHORS > 0 then
+            coordEspRun(LAST_COORD_ANCHORS, Color3.fromRGB(255, 0, 255), "SCAN")
+            return
+        end
+        -- fallback: World // Zero · Heart of Fire (2124728600) coords
         local wzCoords = {
             -- location anchors (from treasure map / location anchors section)
             Vector3.new(349, 90, 2967),   -- Workspace.Map.Lights.Cabin fire light

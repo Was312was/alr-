@@ -210,6 +210,11 @@
                report with fake leads; Keypad/SecretOrb still match.
     v20.31.1: refined to start-boundary only, so compound names like Keypad,
                Keycard and SecretOrb keep matching.
+    v20.32.0: quest-table hits now drive the solution. A matched quest entry
+               (Title/Description/Goal/StatType) becomes the ★ QUEST lead and
+               the verdict is QUEST_DEFINED instead of SERVER_ONLY. Player
+               nametag/score billboards are excluded from the world-text and
+               code scans (they were ranked as passcodes).
 --]]
 
 local HttpService      = game:GetService("HttpService")
@@ -228,7 +233,10 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.31.1"
+local ANALYZER_VERSION = "v20.32.0"
+-- v20.32.0: quest-table entries found for the badge currently analysed. Set by
+-- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
+_LAST_QUEST_MATCHES = {}
 
 -- v20.27.4: LITE_MODE skips the two native-risk passes (script decompile and
 -- GC scanning). Auto-enabled on very large maps; override with _G.BA_LITE=false.
@@ -5955,6 +5963,27 @@ function WorldHintScanner.scan(opts)
     for _, root in ipairs(roots) do
         local ok_d, descs = pcall(workspaceDescendants)
         if ok_d and descs then
+            -- v20.32.0: drop everything under a player character. Overhead
+            -- nametag/score billboards ("10-39", usernames) were being mined
+            -- as map codes and flooding the ranked leads.
+            do
+                local charModels = {}
+                for _, plr in ipairs(Players:GetPlayers()) do
+                    local ch = plr.Character
+                    if ch then charModels[ch] = true end
+                end
+                local filtered = {}
+                for _, d in ipairs(descs) do
+                    local top = d
+                    while top and top.Parent and top.Parent ~= workspace do
+                        top = top.Parent
+                    end
+                    if not (top and charModels[top]) then
+                        filtered[#filtered + 1] = d
+                    end
+                end
+                descs = filtered
+            end
             local count = 0
             for _, d in ipairs(descs) do
                 count = count + 1
@@ -8622,14 +8651,56 @@ function QIE.synthesize(cold, badgeName, badgeDesc)
         end
     end
 
+    -- v20.32.0: a quest-table entry that names this badge is a verified
+    -- condition — put it at the top of LEADS instead of burying it while the
+    -- solution says "SERVER_ONLY / no verified condition".
+    local qm = _LAST_QUEST_MATCHES
+    if type(qm) == "table" and #qm > 0 then
+        local best
+        for _, m in ipairs(qm) do
+            if type(m) == "table" and m.fields
+               and (m.fields.Description or m.fields.Goal) then best = m; break end
+        end
+        if not best then best = qm[1] end
+        if type(best) == "table" then
+            local f = best.fields or {}
+            local objective = tostring(f.Description or f.Title or badgeName or "quest objective")
+            local stat = f.StatType and (" · stat " .. tostring(f.StatType)) or ""
+            local goal = f.Goal and (" · goal " .. tostring(f.Goal)) or ""
+            plan.leads = plan.leads or {}
+            table.insert(plan.leads, 1, {
+                quest = true, rank = 1, score = 1000, confidence = "high",
+                action = string.format("Do the quest objective: %s%s%s", objective, goal, stat),
+                evidence = {
+                    { source_type = "quest-table", ref = tostring(best.where or "?"),
+                      value = objective },
+                },
+            })
+            plan.verdict = "QUEST_DEFINED"
+            plan.confidence = "high"
+            plan.actions = plan.actions or {}
+            table.insert(plan.actions, 1, string.format(
+                "Quest table %s defines this badge: %s%s%s",
+                tostring(best.where or "?"), objective, goal, stat))
+            table.insert(plan.notes,
+                "The quest table is data, not code: it names the objective but not the award path.")
+            table.insert(plan.notes, string.format(
+                "quest-entry match score %d (title/word match) — confirm the chain in-game.",
+                tonumber(best.score) or 0))
+        end
+    end
+
     return plan
 end
 
 function QIE.formatSolution(plan, badgeName, badgeDesc, badgeId)
     local unverified = (plan.verdict == "SERVER_ONLY") or (plan.confidence == "low")
+    local headerLine = unverified
+        and "   SPECULATIVE LEADS (unverified):  "
+        or "   CONFIRMED CONDITION:  "
     local lines = {
         "══════════════════════════════════════════════════════════════════════",
-        "   SPECULATIVE LEADS (unverified):  " .. tostring(badgeName or ("badge " .. (badgeId or "?"))),
+        headerLine .. tostring(badgeName or ("badge " .. (badgeId or "?"))),
         "   analyzer: " .. ANALYZER_VERSION,
         "══════════════════════════════════════════════════════════════════════",
     }
@@ -8657,9 +8728,10 @@ function QIE.formatSolution(plan, badgeName, badgeDesc, badgeId)
         local leadSet = {}
         for _, L in ipairs(plan.leads) do
             leadSet[L.action] = true
+            local rankLabel = L.quest and "★ QUEST" or string.format("Rank %d", L.rank or 0)
             table.insert(lines, string.format(
-                "   Rank %d · score %d · %s confidence",
-                L.rank or 0, L.score or 0, tostring(L.confidence or "?")))
+                "   %s · score %d · %s confidence",
+                rankLabel, L.score or 0, tostring(L.confidence or "?")))
             table.insert(lines, "   Action: " .. tostring(L.action))
             if L.evidence and #L.evidence > 0 then
                 table.insert(lines, "   Evidence:")
@@ -19299,6 +19371,8 @@ local function buildGui()
         local tokenSet = {}
         for _, t in ipairs(tokens or {}) do tokenSet[t] = true end
         local idStr = tostring(badge.id)
+        -- reset per-run so a failed scan can't inherit the previous badge's hit
+        _LAST_QUEST_MATCHES = nil
 
         local mods = {}
         local seenMod = {}
@@ -19338,6 +19412,7 @@ local function buildGui()
             local isMatch = false
             local score = 0
             local scalars = {}
+            local fields = {}
             for k, v in pairs(tbl) do
                 local tv = type(v)
                 if tv == "string" or tv == "number" or tv == "boolean" then
@@ -19345,6 +19420,7 @@ local function buildGui()
                     if #scalars < 10 then
                         table.insert(scalars, tostring(k) .. " = " .. sv:sub(1, 100))
                     end
+                    if fields[tostring(k)] == nil then fields[tostring(k)] = v end
                     if tv == "string" then
                         if sv:find(idStr, 1, true) then
                             isMatch = true
@@ -19363,7 +19439,9 @@ local function buildGui()
                 end
             end
             if isMatch and #scalars >= 2 then
-                table.insert(matches, { where = where, scalars = scalars, score = score })
+                table.insert(matches, {
+                    where = where, scalars = scalars, score = score, fields = fields,
+                })
             end
             for k, v in pairs(tbl) do
                 if type(v) == "table" then
@@ -19430,7 +19508,10 @@ local function buildGui()
         push("║            END QUEST DEFINITION              ║")
         push("╚══════════════════════════════════════════════╝")
         push("")
-        return table.concat(out, "\n")
+        -- v20.32.0: hand the structured matches to the solution builder so a
+        -- real quest-table hit becomes the top lead instead of "SERVER_ONLY".
+        _LAST_QUEST_MATCHES = matches
+        return table.concat(out, "\n"), matches
     end
 
     local crashOut = nil  -- last in-progress report lines, for crash recovery

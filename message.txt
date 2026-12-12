@@ -167,6 +167,8 @@
     v20.27.4: crash breadcrumb (last phase written to reports/last_phase.txt) +
                LITE MODE (skips decompile/GC) auto-enabled on maps >35k
                instances; override with _G.BA_LITE=false.
+    v20.27.5: linked-remote matching ignores generic words (quest/claim/event/
+               item…), removing the QuestWall ×10 noise block.
 --]]
 
 local HttpService      = game:GetService("HttpService")
@@ -185,7 +187,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.27.4"
+local ANALYZER_VERSION = "v20.27.5"
 
 -- v20.27.4: LITE_MODE skips the two native-risk passes (script decompile and
 -- GC scanning). Auto-enabled on very large maps; override with _G.BA_LITE=false.
@@ -7687,7 +7689,8 @@ function QIE.coldInference(badgeId, scripts, badgeDesc, badgeName)
             local short = tostring(r.path or ""):match("([^%.]+)$") or ""
             local spaced = short:gsub("(%l)(%u)", "%1 %2"):lower()
             for w in spaced:gmatch("[%a]+") do
-                if #w >= 5 and not genericTokens[w] and not seenR[r.path] then
+                if #w >= 5 and not genericTokens[w] and not GENERIC_LEAD_TOKENS[w]
+                   and not seenR[r.path] then
                     for _, a in ipairs(locationAnchors) do
                         if tostring(a.path or ""):lower():find(w, 1, true) then
                             seenR[r.path] = true

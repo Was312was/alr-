@@ -215,6 +215,10 @@
                the verdict is QUEST_DEFINED instead of SERVER_ONLY. Player
                nametag/score billboards are excluded from the world-text and
                code scans (they were ranked as passcodes).
+    v20.32.1: quest leads are confidence-tiered — only a badge-id literal is
+               CONFIRMED; a title-only match is QUEST_TABLE_MATCH (medium) and
+               labelled "possible". Sharpshooter proved the need: a same-named
+               MyPark quest ("Score 10 3-Pointers") was not the event route.
 --]]
 
 local HttpService      = game:GetService("HttpService")
@@ -233,7 +237,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.32.0"
+local ANALYZER_VERSION = "v20.32.1"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -8651,9 +8655,11 @@ function QIE.synthesize(cold, badgeName, badgeDesc)
         end
     end
 
-    -- v20.32.0: a quest-table entry that names this badge is a verified
-    -- condition — put it at the top of LEADS instead of burying it while the
-    -- solution says "SERVER_ONLY / no verified condition".
+    -- v20.32.0/1: a quest-table entry that names this badge is a lead — but a
+    -- title-only match (score < 100) is a *candidate*, not a confirmed route.
+    -- v20.32.1: Sharpshooter (Basketball Legends) proved that: the table entry
+    -- "Score 10 3-Pointers" was a different MyPark quest, while the real badge
+    -- route was an event sequence + boss fight.
     local qm = _LAST_QUEST_MATCHES
     if type(qm) == "table" and #qm > 0 then
         local best
@@ -8667,26 +8673,49 @@ function QIE.synthesize(cold, badgeName, badgeDesc)
             local objective = tostring(f.Description or f.Title or badgeName or "quest objective")
             local stat = f.StatType and (" · stat " .. tostring(f.StatType)) or ""
             local goal = f.Goal and (" · goal " .. tostring(f.Goal)) or ""
-            plan.leads = plan.leads or {}
-            table.insert(plan.leads, 1, {
-                quest = true, rank = 1, score = 1000, confidence = "high",
-                action = string.format("Do the quest objective: %s%s%s", objective, goal, stat),
-                evidence = {
-                    { source_type = "quest-table", ref = tostring(best.where or "?"),
-                      value = objective },
-                },
-            })
-            plan.verdict = "QUEST_DEFINED"
-            plan.confidence = "high"
-            plan.actions = plan.actions or {}
-            table.insert(plan.actions, 1, string.format(
-                "Quest table %s defines this badge: %s%s%s",
-                tostring(best.where or "?"), objective, goal, stat))
-            table.insert(plan.notes,
-                "The quest table is data, not code: it names the objective but not the award path.")
-            table.insert(plan.notes, string.format(
-                "quest-entry match score %d (title/word match) — confirm the chain in-game.",
-                tonumber(best.score) or 0))
+            local mscore = tonumber(best.score) or 0
+            local exactTitle = false
+            if f.Title and badgeName then
+                local a = tostring(f.Title):lower():match("^%s*(.-)%s*$") or ""
+                local b = tostring(badgeName):lower():match("^%s*(.-)%s*$") or ""
+                exactTitle = (#a >= 4 and a == b)
+            end
+            local strong = mscore >= 100          -- badge id literal found
+            local candidate = strong or exactTitle
+            if candidate then
+                local actionText
+                if strong then
+                    actionText = string.format("Do the quest objective: %s%s%s", objective, goal, stat)
+                    plan.verdict = "QUEST_DEFINED"
+                    plan.confidence = "high"
+                else
+                    actionText = string.format(
+                        "Possible quest entry (title match): %s%s%s", objective, goal, stat)
+                    plan.verdict = "QUEST_TABLE_MATCH"
+                    plan.confidence = "medium"
+                end
+                plan.leads = plan.leads or {}
+                table.insert(plan.leads, 1, {
+                    quest = true, rank = 1, score = strong and 1000 or 700,
+                    confidence = plan.confidence,
+                    action = actionText,
+                    evidence = {
+                        { source_type = "quest-table", ref = tostring(best.where or "?"),
+                          value = objective },
+                    },
+                })
+                plan.actions = plan.actions or {}
+                table.insert(plan.actions, 1, string.format(
+                    "Quest table %s matches this badge: %s%s%s",
+                    tostring(best.where or "?"), objective, goal, stat))
+                table.insert(plan.notes,
+                    "The quest table is data, not code: it names an objective but not the award path.")
+                if not strong then
+                    table.insert(plan.notes,
+                        "Title-only match (score " .. tostring(mscore) ..
+                        ") — another quest may share this name; verify the chain in-game.")
+                end
+            end
         end
     end
 
@@ -8695,9 +8724,9 @@ end
 
 function QIE.formatSolution(plan, badgeName, badgeDesc, badgeId)
     local unverified = (plan.verdict == "SERVER_ONLY") or (plan.confidence == "low")
-    local headerLine = unverified
-        and "   SPECULATIVE LEADS (unverified):  "
-        or "   CONFIRMED CONDITION:  "
+    local headerLine = (plan.verdict == "QUEST_DEFINED")
+        and "   CONFIRMED CONDITION:  "
+        or "   SPECULATIVE LEADS (unverified):  "
     local lines = {
         "══════════════════════════════════════════════════════════════════════",
         headerLine .. tostring(badgeName or ("badge " .. (badgeId or "?"))),
@@ -8707,6 +8736,10 @@ function QIE.formatSolution(plan, badgeName, badgeDesc, badgeId)
     if unverified then
         table.insert(lines, "   ⚠ No verified client-side condition was found.")
         table.insert(lines, "   These are name/world heuristics, not a confirmed route.")
+    end
+    if plan.verdict == "QUEST_TABLE_MATCH" then
+        table.insert(lines,
+            "   A quest-table entry may describe this badge — candidate, not a proven route.")
     end
     if badgeDesc and #badgeDesc > 0 then
         local d = tostring(badgeDesc):gsub("\n", " "):sub(1, 220)
@@ -21788,7 +21821,8 @@ local function buildGui()
             end
             if solPath then push("   💾 solution saved → " .. solPath) end
             if LITE_MODE then
-                push("   ⚡ LITE MODE — decompile + GC scans skipped (large map). set _G.BA_LITE=false to force full.")
+                push("   ⚡ LITE MODE — decompile + GC scans skipped (large map). " ..
+                    "script-defined route logic was NOT read; set _G.BA_LITE=false and re-run to mine scripts.")
             end
             push("")
             if cold._tokenSource then

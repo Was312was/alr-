@@ -197,6 +197,9 @@
                is keyed by root place id), extracts every /gamebadge/ id, and
                resolves each through the official API. This surfaces the
                disabled badges the public universe list no longer returns.
+    v20.29.1: hunter reports a HIDDEN/DISABLED section instead of silently
+               dropping already-awarded hidden badges, shows updated age per
+               candidate, and queues hidden rows into the badge list too.
 --]]
 
 local HttpService      = game:GetService("HttpService")
@@ -215,7 +218,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.29.0"
+local ANALYZER_VERSION = "v20.29.1"
 
 -- v20.27.4: LITE_MODE skips the two native-risk passes (script decompile and
 -- GC scanning). Auto-enabled on very large maps; override with _G.BA_LITE=false.
@@ -9640,6 +9643,11 @@ function EventBadgeHunter.scan(opts)
             c.classification = "RECENT_LIVE"
         elseif c.awardCount == 0 and updated > 365 then
             c.classification = "SHELVED"
+        elseif c.hidden and not c.enabled then
+            -- surfaced only via script mining / Rolimon's; disabled but already
+            -- awarded in the past (ended events, retired secrets). Not staged,
+            -- but worth showing because the public list hides them entirely.
+            c.classification = "HIDDEN_DISABLED"
         else
             c.classification = "NOISE"
         end
@@ -9672,8 +9680,9 @@ function EventBadgeHunter.formatReport(report, opts)
         for n = 1, math.min(limit or 12, #items) do
             local c = items[n]
             push(string.format("   [%d] score %d · %q (badge %d)", n, c.score, c.name:sub(1, 40), c.badgeId))
-            push(string.format("        created %s · enabled=%s · %d awards%s",
+            push(string.format("        created %s · updated %s · enabled=%s · %d awards%s",
                 c.createdDaysAgo and (c.createdDaysAgo .. "d ago") or "?",
+                c.updatedDaysAgo and (c.updatedDaysAgo .. "d ago") or "?",
                 tostring(c.enabled), c.awardCount, c.hidden and " · hidden" or ""))
             if c.batch then push("        " .. c.batch) end
             if #c.signals > 0 then
@@ -9687,6 +9696,7 @@ function EventBadgeHunter.formatReport(report, opts)
     section("STAGED_EVENT (score ≥ 60)", "STAGED_EVENT", 12)
     section("ACTIVE_UNUSED", "ACTIVE_UNUSED", 8)
     section("RECENT_LIVE", "RECENT_LIVE", 6)
+    section("HIDDEN / DISABLED (only visible via rolimons + scripts)", "HIDDEN_DISABLED", 15)
 
     local shelved = 0
     for _, c in ipairs(report.candidates or {}) do
@@ -11983,7 +11993,7 @@ local function buildGui()
             for _, c in ipairs(report.candidates or {}) do
                 if inserted >= 80 then break end
                 if c.classification == "STAGED_EVENT" or c.classification == "ACTIVE_UNUSED"
-                   or c.classification == "RECENT_LIVE" then
+                   or c.classification == "RECENT_LIVE" or c.classification == "HIDDEN_DISABLED" then
                     local okAdd = pcall(function()
                         addBadgeToList({
                             id = c.badgeId, name = c.name, description = c.description,

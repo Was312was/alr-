@@ -236,6 +236,9 @@
                skipped too.
     v20.36.1: more narrative stop words (where/should/would/under/…) so long
                flavour descriptions don't become search tokens.
+    v20.37.0: token-named leads are deduped per token (max 4) — "kitchen" in a
+               cooking game produced a dozen identical leads. The walkthrough
+               header now says it is generated, not a real wiki guide.
 --]]
 
 local HttpService      = game:GetService("HttpService")
@@ -254,7 +257,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.36.1"
+local ANALYZER_VERSION = "v20.37.0"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -7489,17 +7492,26 @@ function CrossSourceLinker.build(cold, badgeName, badgeDesc)
     end
 
     -- 11.8) Token-named world instances (Card_Shedletsky) + BadgeID props.
+    -- v20.37.0: one lead per token, max 4. A themed map ("kitchen" in a cooking
+    -- game) produced a dozen identical token-match leads and buried the real
+    -- signals (ChefQuest remote, cooking stations).
+    local tnSeenToken, tnShown = {}, 0
     for _, tn in ipairs(cold.tokenNamed or {}) do
-        local posStr = ""
-        if tn.pos then
-            posStr = string.format(" at (%.0f, %.0f, %.0f)", tn.pos.X, tn.pos.Y, tn.pos.Z)
+        local tk = tostring(tn.token or "")
+        if not tnSeenToken[tk] and tnShown < 4 then
+            tnSeenToken[tk] = true
+            tnShown = tnShown + 1
+            local posStr = ""
+            if tn.pos then
+                posStr = string.format(" at (%.0f, %.0f, %.0f)", tn.pos.X, tn.pos.Y, tn.pos.Z)
+            end
+            local lead = newLead(string.format(
+                "Instance %q at %s%s matches this badge's distinctive token — inspect/interact with it.",
+                tostring(tn.name):sub(1, 50), tostring(tn.path or "?"):sub(1, 80), posStr),
+                { bonus = 550, tokenOverlap = 2, confidence = "medium" })
+            addEv(lead, "workspace", tn.path or "?", "token: " .. tostring(tn.token))
+            addEv(lead, "badge", badgeName or "?", "token in instance name")
         end
-        local lead = newLead(string.format(
-            "Instance %q at %s%s matches this badge's distinctive token — inspect/interact with it.",
-            tostring(tn.name):sub(1, 50), tostring(tn.path or "?"):sub(1, 80), posStr),
-            { bonus = 650, tokenOverlap = 2, confidence = "medium" })
-        addEv(lead, "workspace", tn.path or "?", "token: " .. tostring(tn.token))
-        addEv(lead, "badge", badgeName or "?", "token in instance name")
     end
     for _, h in ipairs(cold.worldHints or {}) do
         if h.kind == "value-instance" and h.name
@@ -21066,6 +21078,7 @@ local function buildGui()
         push("╔══════════════════════════════════════════════╗")
         push("║  📖 WIKI WALKTHROUGH                          ║")
         push("╚══════════════════════════════════════════════╝")
+        push("   ⚠ generated from scan heuristics — not a real wiki guide.")
 
         -- v20.9.4 FIX #45: RETIRED-BADGE DETECTION
         -- if the badge is dead by every observable metric, don't waste the user's

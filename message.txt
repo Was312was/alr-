@@ -189,6 +189,10 @@
                asset instead of a % of max (no more +25 on every badge), hidden
                IDs from scripts are filtered to this universe, and a warning
                explains that the public list omits disabled badges.
+    v20.28.2: hunter now folds in the badges the on-load hidden finder already
+               discovered (inventory + instance/module ids + neighbor sweep),
+               so it scores what the badge list actually knows instead of
+               re-fetching from scratch.
 --]]
 
 local HttpService      = game:GetService("HttpService")
@@ -207,7 +211,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.28.1"
+local ANALYZER_VERSION = "v20.28.2"
 
 -- v20.27.4: LITE_MODE skips the two native-risk passes (script decompile and
 -- GC scanning). Auto-enabled on very large maps; override with _G.BA_LITE=false.
@@ -9309,7 +9313,7 @@ function _ehAwards(b)
     if b and b.statistics and b.statistics.awardedCount then
         return tonumber(b.statistics.awardedCount) or 0
     end
-    return tonumber(b and b.awardCount) or 0
+    return tonumber(b and (b.awardCount or b.awardedCount)) or 0
 end
 
 function EventBadgeHunter.scan(opts)
@@ -9432,6 +9436,29 @@ function EventBadgeHunter.scan(opts)
     else
         report.warnings[#report.warnings + 1] = "no scripts available for hidden mining"
     end
+
+    -- 3b) fold in badges the existing on-load hidden finder already surfaced
+    -- (inventory + script/instance/module ids + neighbor-id sweep). Without
+    -- this the hunter would ignore everything the badge list already knows.
+    if type(opts.known) == "table" then
+        local folded = 0
+        for _, b in ipairs(opts.known) do
+            if folded >= 300 then break end
+            local id = b and tonumber(b.id)
+            if id and not seen[id] then
+                local uni = b.awardingUniverseId
+                if (not uni) or tonumber(uni) == universe then
+                    folded = folded + 1
+                    b.hidden = true
+                    hiddenSet[id] = true
+                    seen[id] = true
+                    all[#all + 1] = b
+                    report.hiddenCount = report.hiddenCount + 1
+                end
+            end
+        end
+    end
+
     if report.hiddenCount == 0 then
         report.warnings[#report.warnings + 1] =
             "the public badge list omits disabled badges; 0 hidden surfaced " ..
@@ -9445,7 +9472,7 @@ function EventBadgeHunter.scan(opts)
             badgeId = b.id,
             name = tostring(b.name or ""),
             description = tostring(b.description or ""),
-            iconId = tonumber(b.iconImageId) or 0,
+            iconId = tonumber(b.iconImageId or b.iconId) or 0,
             awardCount = _ehAwards(b),
             enabled = b.enabled == true,
             hidden = b.hidden == true or hiddenSet[b.id] == true,
@@ -11882,7 +11909,7 @@ local function buildGui()
         huntBtn.Text = "⏳ HUNTING…"
         detailText.Text = "🎯 scanning universe badges + mining hidden IDs…"
         task.spawn(function()
-            local ok, report = pcall(function() return EventBadgeHunter.scan({}) end)
+            local ok, report = pcall(function() return EventBadgeHunter.scan({ known = allBadges }) end)
             if not ok or type(report) ~= "table" then
                 huntBtn:SetAttribute("running", false)
                 huntBtn.Text = "🎯 HUNT EVENT BADGES"

@@ -193,6 +193,10 @@
                discovered (inventory + instance/module ids + neighbor sweep),
                so it scores what the badge list actually knows instead of
                re-fetching from scratch.
+    v20.29.0: hunter also reads Rolimon's disabled-badge index (their game page
+               is keyed by root place id), extracts every /gamebadge/ id, and
+               resolves each through the official API. This surfaces the
+               disabled badges the public universe list no longer returns.
 --]]
 
 local HttpService      = game:GetService("HttpService")
@@ -211,7 +215,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.28.2"
+local ANALYZER_VERSION = "v20.29.0"
 
 -- v20.27.4: LITE_MODE skips the two native-risk passes (script decompile and
 -- GC scanning). Auto-enabled on very large maps; override with _G.BA_LITE=false.
@@ -9246,6 +9250,7 @@ EventBadgeHunter._cache = {}
 EventBadgeHunter.ICON_THRESHOLD = 0
 EventBadgeHunter.MAX_BADGES = 2000
 EventBadgeHunter.MAX_HIDDEN_LOOKUPS = 40
+EventBadgeHunter.MAX_ROLIMONS_LOOKUPS = 80
 EventBadgeHunter.SEASONAL = {
     "christmas", "yule", "hanukkah", "kwanzaa", "solstice", "snowflake",
     "gingerbread", "reindeer", "stocking", "snowglobe", "candycane",
@@ -9321,7 +9326,7 @@ function EventBadgeHunter.scan(opts)
     local report = {
         scannedAt = os.time(), universeId = UniverseId,
         universeName = tostring(game.Name or "?"),
-        totalBadges = 0, hiddenCount = 0,
+        totalBadges = 0, hiddenCount = 0, rolimonsCount = 0,
         candidates = {}, batches = {}, warnings = {},
     }
     local universe = UniverseId or game.GameId
@@ -9329,10 +9334,14 @@ function EventBadgeHunter.scan(opts)
         report.warnings[1] = "game.GameId is 0 (not inside an experience)."
         return report
     end
+    local rootPlaceId = tonumber(opts.rootPlaceId) or tonumber(PlaceId)
     pcall(function()
         local g = _ehGet("https://games.roblox.com/v1/games?universeIds=" .. tostring(universe))
-        if g and g.data and g.data[1] and g.data[1].name then
-            report.universeName = tostring(g.data[1].name)
+        if g and g.data and g.data[1] then
+            if g.data[1].name then report.universeName = tostring(g.data[1].name) end
+            if g.data[1].rootPlaceId then
+                rootPlaceId = tonumber(g.data[1].rootPlaceId) or rootPlaceId
+            end
         end
     end)
 
@@ -9384,7 +9393,7 @@ function EventBadgeHunter.scan(opts)
         EventBadgeHunter.ICON_THRESHOLD = threshold
     end
 
-    -- 3) hidden mining from scripts
+    -- 3) hidden mining — scripts + Rolimon's disabled-badge index
     local scripts = opts.scripts
     if not scripts then
         local ok, s = pcall(function()
@@ -9393,6 +9402,37 @@ function EventBadgeHunter.scan(opts)
         if ok then scripts = s end
     end
     local hiddenSet = {}
+    local scriptLookups, roliLookups = 0, 0
+
+    -- resolve one candidate ID against the official API and keep it only when it
+    -- belongs to this universe. shared cache keeps repeat scans cheap.
+    local function resolveHidden(id)
+        local cached = EventBadgeHunter._cache[id]
+        local meta
+        if cached and (os.time() - cached.t) < 3600 then
+            meta = cached.meta
+        else
+            meta = _ehGet("https://badges.roblox.com/v1/badges/" .. tostring(id), report)
+            EventBadgeHunter._cache[id] = { t = os.time(), meta = meta }
+            task.wait(0.1)
+        end
+        if meta and meta.id then
+            -- a literal ID from a script can belong to another game (crossover
+            -- hooks); only keep badges awarded by this universe
+            local au = meta.awardingUniverse
+            local sameUni = (type(au) ~= "table") or (tonumber(au.id) == universe)
+            if sameUni and not seen[meta.id] then
+                meta.hidden = true
+                hiddenSet[meta.id] = true
+                seen[meta.id] = true
+                all[#all + 1] = meta
+                report.hiddenCount = report.hiddenCount + 1
+                return true
+            end
+        end
+        return false
+    end
+
     if scripts then
         local okD, ids = pcall(function()
             return discoverFromScripts(scripts, nil, function() return false end)
@@ -9401,33 +9441,11 @@ function EventBadgeHunter.scan(opts)
             local idList = {}
             for id in pairs(ids) do idList[#idList + 1] = id end
             table.sort(idList, function(a, b) return a > b end)
-            local lookups = 0
             for _, id in ipairs(idList) do
-                if lookups >= EventBadgeHunter.MAX_HIDDEN_LOOKUPS then break end
+                if scriptLookups >= EventBadgeHunter.MAX_HIDDEN_LOOKUPS then break end
                 if not seen[id] then
-                    lookups = lookups + 1
-                    local cached = EventBadgeHunter._cache[id]
-                    local meta
-                    if cached and (os.time() - cached.t) < 3600 then
-                        meta = cached.meta
-                    else
-                        meta = _ehGet("https://badges.roblox.com/v1/badges/" .. tostring(id), report)
-                        EventBadgeHunter._cache[id] = { t = os.time(), meta = meta }
-                        task.wait(0.1)
-                    end
-                    if meta and meta.id then
-                        -- a literal ID from a script can belong to another game
-                        -- (crossover hooks); only keep this universe's badges
-                        local au = meta.awardingUniverse
-                        local sameUni = (type(au) ~= "table") or (tonumber(au.id) == universe)
-                        if sameUni then
-                            meta.hidden = true
-                            hiddenSet[meta.id] = true
-                            seen[meta.id] = true
-                            all[#all + 1] = meta
-                            report.hiddenCount = report.hiddenCount + 1
-                        end
-                    end
+                    scriptLookups = scriptLookups + 1
+                    resolveHidden(id)
                 end
             end
         else
@@ -9435,6 +9453,49 @@ function EventBadgeHunter.scan(opts)
         end
     else
         report.warnings[#report.warnings + 1] = "no scripts available for hidden mining"
+    end
+
+    -- 3a) Rolimon's already indexes disabled badges the official list hides.
+    -- Their game page is keyed by root place id; scrape the badge links and
+    -- resolve each ID through the official API for authoritative metadata.
+    local roliAdded = 0
+    if rootPlaceId and rootPlaceId > 0 then
+        local okR, body = pcall(function()
+            local resp = http_req({ Url = "https://www.rolimons.com/game/" .. tostring(rootPlaceId),
+                Method = "GET",
+                Headers = { ["User-Agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) " ..
+                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0 Safari/537.36" } })
+            if type(resp) == "table" and (resp.StatusCode == 200 or resp.Status == 200) then
+                return resp.Body or resp.body
+            end
+            return nil
+        end)
+        if okR and type(body) == "string" then
+            local ids, uniq = {}, {}
+            for raw in body:gmatch("gamebadge/(%d%d%d%d%d%d%d%d%d+)") do
+                local n = tonumber(raw)
+                if n and not uniq[n] then
+                    uniq[n] = true
+                    ids[#ids + 1] = n
+                    if #ids >= 400 then break end
+                end
+            end
+            for _, id in ipairs(ids) do
+                if roliLookups >= EventBadgeHunter.MAX_ROLIMONS_LOOKUPS then break end
+                if not seen[id] then
+                    roliLookups = roliLookups + 1
+                    if resolveHidden(id) then roliAdded = roliAdded + 1 end
+                end
+            end
+            report.rolimonsCount = roliAdded
+            if #ids == 0 then
+                report.warnings[#report.warnings + 1] =
+                    "rolimons page had no badge links (layout change?)"
+            end
+        else
+            report.warnings[#report.warnings + 1] =
+                "rolimons unavailable (blocked by Cloudflare or offline)"
+        end
     end
 
     -- 3b) fold in badges the existing on-load hidden finder already surfaced
@@ -9461,8 +9522,8 @@ function EventBadgeHunter.scan(opts)
 
     if report.hiddenCount == 0 then
         report.warnings[#report.warnings + 1] =
-            "the public badge list omits disabled badges; 0 hidden surfaced " ..
-            "(staged badges may only live in server scripts)"
+            "no hidden badges surfaced (public list omits disabled badges; " ..
+            "scripts and the Rolimon's index had nothing verifiable)"
     end
 
     -- 4) normalize + score (structural only)
@@ -9597,8 +9658,9 @@ function EventBadgeHunter.formatReport(report, opts)
     push("║  🎯 EVENT BADGE HUNTER                        ║")
     push("╚══════════════════════════════════════════════╝")
     push(string.format("  universe: %s (%d)", tostring(report.universeName or "?"), report.universeId or 0))
-    push(string.format("  scanned %d badges · %d hidden mined · %d batch(es)",
-        report.totalBadges or 0, report.hiddenCount or 0, #(report.batches or {})))
+    push(string.format("  scanned %d badges · %d hidden (%d via rolimons) · %d batch(es)",
+        report.totalBadges or 0, report.hiddenCount or 0,
+        report.rolimonsCount or 0, #(report.batches or {})))
 
     local function section(name, cls, limit)
         local items = {}

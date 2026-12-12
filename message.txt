@@ -160,6 +160,10 @@
     v20.27.2: UGC/secret pedestals (IsSecret/BadgeId/UGCModel attributes) become
                high-confidence leads with their Claim prompt; covers event
                reward pedestals like the Hunt/R20 UGCPedestalSecret.
+    v20.27.3: Rivals crash hardening — PlayerGui walked via cached BFS (no
+               GetDescendants recursion), every remaining raw GetDescendants
+               routed through safeDescendants, and GC scans use functions-only
+               getgc(false) with 15k / 3s caps.
 --]]
 
 local HttpService      = game:GetService("HttpService")
@@ -178,7 +182,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.27.2"
+local ANALYZER_VERSION = "v20.27.3"
 
 -- v20.18.4: generic badge words must not drive matching. "event" alone matched
 -- 60 BreakEvent/DarknessPart props and 10 remotes on the RB Battles badge.
@@ -248,6 +252,20 @@ function truncName(s, n)
     s = tostring(s or "?")
     if #s > n then return s:sub(1, n - 1) .. "…" end
     return s
+end
+
+-- v20.27.3: PlayerGui can be a very deep React tree in big games (Rivals).
+-- GetDescendants() recurses in C and can crash the client. BFS with a cache.
+local _pgCache, _pgCacheAt, _pgCachePlace = nil, 0, nil
+function playerGuiDescendants()
+    local pg = LocalPlayer and LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    if not pg then return {} end
+    if _pgCache and _pgCachePlace == PlaceId and (os.clock() - _pgCacheAt) < 2 then
+        return _pgCache
+    end
+    local list = safeDescendants(pg, 6000, 1.0)
+    _pgCache, _pgCacheAt, _pgCachePlace = list, os.clock(), PlaceId
+    return list
 end
 
 -- v20.18.2: one workspace snapshot per analysis. DTI/World Zero have enough
@@ -1934,7 +1952,7 @@ function SignalCluster.hookTextBoxes()
         end
     end
     pcall(function()
-        for _, d in ipairs(pg:GetDescendants()) do
+        for _, d in ipairs(playerGuiDescendants()) do
             if d:IsA("TextBox") then hookBox(d) end
         end
         local da = pg.DescendantAdded:Connect(function(d)
@@ -2245,7 +2263,7 @@ function PuzzleReader.scan(opts)
     pcall(function()
         local pg = LocalPlayer and LocalPlayer:FindFirstChildOfClass("PlayerGui")
         if not pg then return end
-        for _, d in ipairs(pg:GetDescendants()) do
+        for _, d in ipairs(playerGuiDescendants()) do
             if not visit(d) then break end
             if d:IsA("TextLabel") or d:IsA("TextButton") then
                 local text = tostring(d.Text or ""):sub(1, 12)
@@ -2684,7 +2702,7 @@ function PassiveWatcher.start()
                 end
             end
         end
-        local ok_d, descs = pcall(function() return pg:GetDescendants() end)
+        local ok_d, descs = true, playerGuiDescendants()
         if ok_d and descs then for _, d in ipairs(descs) do pcall(hookText, d) end end
         local pgc = pg.DescendantAdded:Connect(function(d) pcall(hookText, d) end)
         table.insert(PassiveWatcher.conns, pgc); wired = wired + 1
@@ -4218,7 +4236,7 @@ function WorldScan.gather(opts)
     pcall(function()
         local pg = LocalPlayer and LocalPlayer:FindFirstChildOfClass("PlayerGui")
         if pg then
-            for _, d in ipairs(pg:GetDescendants()) do
+            for _, d in ipairs(playerGuiDescendants()) do
                 if (os.clock() - t0) > 10 then break end
                 if d:IsA("TextBox") and #out.textBoxes < maxEach then
                     table.insert(out.textBoxes, {
@@ -4894,7 +4912,7 @@ function DormantContent.scan()
             if root == workspace then
                 descs = workspaceDescendants()
             else
-                local ok_d, list = pcall(function() return root:GetDescendants() end)
+                local ok_d, list = true, safeDescendants(root, 40000, 2)
                 if ok_d then descs = list end
             end
             if descs then
@@ -5060,7 +5078,7 @@ function DeepGC.scanConstants(opts)
     local maxItems = opts.maxItems or 200
     local findings = { codes = {}, attrNames = {}, remoteNames = {}, pathHints = {} }
     local seenCode, seenAttr, seenRem, seenPath = {}, {}, {}, {}
-    local gcOk, gc = pcall(getgc, true)
+    local gcOk, gc = pcall(getgc, false)
     if not gcOk or type(gc) ~= "table" then return findings end
     local scanned = 0
     for _, v in pairs(gc) do
@@ -5124,12 +5142,13 @@ end
 -- ALL constants from those functions — those are the badge's associated data.
 function DeepGC.findBadgeAssociatedConstants(badgeId)
     local results = {}
-    local gcOk, gc = pcall(getgc, true)
+    local gcOk, gc = pcall(getgc, false)
     if not gcOk or type(gc) ~= "table" then return results end
+    if #gc > 150000 then return results end
     local t0 = os.clock()
     local scanned = 0
     for _, v in pairs(gc) do
-        if #results >= 20 or scanned >= 60000 or (os.clock() - t0) > 6 then break end
+        if #results >= 20 or scanned >= 15000 or (os.clock() - t0) > 3 then break end
         if type(v) == "function" then
             scanned = scanned + 1
             pcall(function()
@@ -5791,7 +5810,7 @@ end
 
 function _gatherGuiText(gui, acc, parentPath)
     if _isUiNoisePath(gui:GetFullName()) then return end
-    local ok_descs, descs = pcall(function() return gui:GetDescendants() end)
+    local ok_descs, descs = true, safeDescendants(gui, 1500, 0.4)
     if not ok_descs then return end
     for _, d in ipairs(descs) do
         local ok_text, text = pcall(function()
@@ -6111,7 +6130,7 @@ function WorldHintScanner.scan(opts)
             local letters = {}
             for _, c in ipairs(parent:GetChildren()) do
                 if c:IsA("BasePart") then
-                    local okD, descs = pcall(function() return c:GetDescendants() end)
+                    local okD, descs = true, safeDescendants(c, 500, 0.2)
                     if okD then
                         for _, dd in ipairs(descs) do
                             if (dd:IsA("TextLabel") or dd:IsA("SurfaceGui")) then
@@ -7666,7 +7685,7 @@ function QIE.coldInference(badgeId, scripts, badgeDesc, badgeName)
         if pg then
             local seen = {}
             local nUI, tUI = 0, os.clock()
-            for _, d in ipairs(pg:GetDescendants()) do
+            for _, d in ipairs(playerGuiDescendants()) do
                 nUI = nUI + 1
                 if nUI > 4000 or (os.clock() - tUI) > 1 then break end
                 local fullLow = d:GetFullName():lower()
@@ -9490,13 +9509,19 @@ function scanClosures(badgeId, progress, cancelled)
     local hits = {}
     progress(0, 1)
     yield()
-    local gc = getgc(true)
-    local cap = math.min(#gc, MAX_GC_OBJS, 60000)
+    local okGc, gc = pcall(getgc, false)
+    if not okGc or type(gc) ~= "table" then return hits end
+    -- v20.27.3: huge Lua states (Rivals) freeze/crash when tens of thousands of
+    -- functions are probed with getconstants/getupvalues. hard-cap + newest slice.
+    local total = #gc
+    if total > 150000 then return hits end
+    local cap = math.min(total, MAX_GC_OBJS, 15000)
+    local startIdx = math.max(1, total - cap + 1)
     local t0 = os.clock()
-    local i = 1
-    while i <= cap do
-        if cancelled() or (os.clock() - t0) > 6 then return hits end
-        local chunkEnd = math.min(i + GC_CHUNK - 1, cap)
+    local i = startIdx
+    while i <= total do
+        if cancelled() or (os.clock() - t0) > 3 then return hits end
+        local chunkEnd = math.min(i + GC_CHUNK - 1, total)
         for j = i, chunkEnd do
             local obj = gc[j]
             if type(obj) == "function" then
@@ -9526,7 +9551,7 @@ function scanClosures(badgeId, progress, cancelled)
                 end
             end
         end
-        progress(chunkEnd, cap)
+        progress(chunkEnd, total)
         yield()
         i = chunkEnd + 1
     end
@@ -13815,7 +13840,7 @@ local function buildGui()
         local pg = LocalPlayer:FindFirstChild("PlayerGui")
         if not pg then return out end
         local n = 0
-        for _, d in ipairs(pg:GetDescendants()) do
+        for _, d in ipairs(playerGuiDescendants()) do
             n = n + 1
             if n > 4000 then break end
             if n % 400 == 0 then
@@ -15422,7 +15447,7 @@ local function buildGui()
         local pg = lp and lp:FindFirstChildOfClass("PlayerGui")
         if pg then
             local count = 0
-            for _, g in ipairs(pg:GetDescendants()) do
+            for _, g in ipairs(playerGuiDescendants()) do
                 count = count + 1
                 if count > 2000 then break end
                 for _, spec in ipairs(WATCH_PROPS) do
@@ -15980,7 +16005,7 @@ local function buildGui()
             -- PlayerGui ScreenGui.Enabled flips
             local pg = lp:FindFirstChildOfClass("PlayerGui")
             if pg then
-                for _, g in ipairs(pg:GetDescendants()) do
+                for _, g in ipairs(playerGuiDescendants()) do
                     if g:IsA("ScreenGui") then
                         local okG, c3 = pcall(function()
                             return g:GetPropertyChangedSignal("Enabled"):Connect(function()
@@ -18009,7 +18034,7 @@ local function buildGui()
                 if #list >= 30000 then return list end
             end
             if pg then
-                local okp, pgList = pcall(function() return pg:GetDescendants() end)
+                local okp, pgList = true, playerGuiDescendants()
                 if okp and pgList then
                     for _, x in ipairs(pgList) do
                         list[#list + 1] = x
@@ -18534,7 +18559,7 @@ local function buildGui()
             local links, seenLink = {}, {}
             local tLink = os.clock()
             for _, f in ipairs(roots) do
-                for _, d in ipairs(f:GetDescendants()) do
+                for _, d in ipairs(safeDescendants(f, 20000, 1)) do
                     if (os.clock() - tLink) > 1.5 then break end
                     if d:IsA("RemoteEvent") or d:IsA("RemoteFunction")
                        or d:IsA("UnreliableRemoteEvent") then

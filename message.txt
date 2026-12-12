@@ -171,6 +171,8 @@
                item…), removing the QuestWall ×10 noise block.
     v20.27.6: ESP COORDS now marks the latest scan's anchors (was hardcoded to
                World // Zero coords, so it showed nothing in other games).
+    v20.27.7: ESP toggles — ESP COORDS hides on the second click; TOUCH ANCHORS
+               hides on the third (scan → place → clear) with a CLEAR ESP label.
 --]]
 
 local HttpService      = game:GetService("HttpService")
@@ -189,7 +191,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.27.6"
+local ANALYZER_VERSION = "v20.27.7"
 
 -- v20.27.4: LITE_MODE skips the two native-risk passes (script decompile and
 -- GC scanning). Auto-enabled on very large maps; override with _G.BA_LITE=false.
@@ -22511,46 +22513,66 @@ local function buildGui()
         pcall(function() detail.CanvasPosition = Vector2.new(0, 0) end)
     end)
 
+    local coordEspShown = false
+    local coordBaseLabel = coordBtn.Text
     coordBtn.MouseButton1Click:Connect(function()
-        if LAST_COORD_ANCHORS and #LAST_COORD_ANCHORS > 0 then
-            coordEspRun(LAST_COORD_ANCHORS, Color3.fromRGB(255, 0, 255), "SCAN")
+        if coordEspShown then
+            coordEspClear()
+            coordEspShown = false
+            coordBtn.Text = coordBaseLabel
+            detailText.Text = "📍 Coord ESP cleared."
             return
         end
-        -- fallback: World // Zero · Heart of Fire (2124728600) coords
-        local wzCoords = {
-            -- location anchors (from treasure map / location anchors section)
-            Vector3.new(349, 90, 2967),   -- Workspace.Map.Lights.Cabin fire light
-            Vector3.new(1121, 73, 3384),  -- Workspace.SecretDungeon.FireParticle.FireParticlePart
-            Vector3.new(1093, 70, 2935),  -- Workspace.SecretDungeon.FireParticle.FireParticlePart
-            Vector3.new(1432, 58, 4472),  -- Workspace.SecretDungeon.FireParticle.Model.FireParticlePart
-            -- invisible triggers / physics anomalies (from treasure map walkthrough)
-            Vector3.new(1513, 82, 2195),
-            Vector3.new(327, 77, 3227),
-            Vector3.new(-59, 62, 1444),
-            Vector3.new(1513, 82, 2468),
-            Vector3.new(415, 62, 1980),
-            Vector3.new(150, 62, 1980),
-            Vector3.new(1352, 0, 4012),
-            Vector3.new(1430, 0, 4380),
-            Vector3.new(1499, 0, 4296),
-            Vector3.new(1400, 0, 4042),
-            -- zone cluster center
-            Vector3.new(1006, 75, 3197),  -- SECRET_ROOM center
-        }
-        coordEspRun(wzCoords, Color3.fromRGB(255, 0, 255), "WZ")
+        if LAST_COORD_ANCHORS and #LAST_COORD_ANCHORS > 0 then
+            coordEspRun(LAST_COORD_ANCHORS, Color3.fromRGB(255, 0, 255), "SCAN")
+        else
+            -- fallback: World // Zero · Heart of Fire (2124728600) coords
+            local wzCoords = {
+                -- location anchors (from treasure map / location anchors section)
+                Vector3.new(349, 90, 2967),   -- Workspace.Map.Lights.Cabin fire light
+                Vector3.new(1121, 73, 3384),  -- Workspace.SecretDungeon.FireParticle.FireParticlePart
+                Vector3.new(1093, 70, 2935),  -- Workspace.SecretDungeon.FireParticle.FireParticlePart
+                Vector3.new(1432, 58, 4472),  -- Workspace.SecretDungeon.FireParticle.Model.FireParticlePart
+                -- invisible triggers / physics anomalies (from treasure map walkthrough)
+                Vector3.new(1513, 82, 2195),
+                Vector3.new(327, 77, 3227),
+                Vector3.new(-59, 62, 1444),
+                Vector3.new(1513, 82, 2468),
+                Vector3.new(415, 62, 1980),
+                Vector3.new(150, 62, 1980),
+                Vector3.new(1352, 0, 4012),
+                Vector3.new(1430, 0, 4380),
+                Vector3.new(1499, 0, 4296),
+                Vector3.new(1400, 0, 4042),
+                -- zone cluster center
+                Vector3.new(1006, 75, 3197),  -- SECRET_ROOM center
+            }
+            coordEspRun(wzCoords, Color3.fromRGB(255, 0, 255), "WZ")
+        end
+        coordEspShown = true
+        coordBtn.Text = "🧹 HIDE COORDS"
     end)
 
-    local touchEspActive = false
+    local touchState = 0   -- 0 idle · 1 scanned (place) · 2 markers shown (clear)
     local lastTouchFound = {}
+    local touchBaseLabel = touchBtn.Text
     touchBtn.MouseButton1Click:Connect(function()
-        if not touchEspActive then
+        if touchState == 2 then
+            -- third click: hide the markers
+            touchAnchorEspClear()
+            touchState = 0
+            touchBtn.Text = touchBaseLabel
+            detailText.Text = "📍 Touch-anchor ESP cleared."
+            return
+        end
+        if touchState == 0 then
             -- SCAN phase: find anchors, show list only (no ESP yet)
             detailText.Text = "🔍 Scanning for touch anchors..."
             task.spawn(function()
                 local ok, found = pcall(function() return scanTouchAnchors(60) end)
                 if not ok or type(found) ~= "table" then
-                    touchEspActive = false
-                    touchBtn.Text = "🔍 TOUCH ANCHORS"
+                    touchState = 0
+                    touchBtn.Text = touchBaseLabel
                     detailText.Text = string.format(
                         "🔍 TOUCH ANCHORS · scan errored\n%s\n\ntry again — if it keeps failing, run Net Correlator first.",
                         tostring(found):sub(1, 200))
@@ -22577,32 +22599,37 @@ local function buildGui()
                 if #found == 0 then
                     table.insert(out, "no anchors found. this place may be fully server-side or already loaded elsewhere.")
                     detailText.Text = table.concat(out, "\n")
-                    touchEspActive = false
-                    touchBtn.Text = "🔍 TOUCH ANCHORS"
+                    touchState = 0
+                    touchBtn.Text = touchBaseLabel
                 else
-                    table.insert(out, "hit 🔍 TOUCH ANCHORS again to place ESP markers on the top 15.")
+                    table.insert(out, "hit TOUCH ANCHORS again to place ESP markers on the top 15.")
+                    table.insert(out, "(a third click will clear them)")
                     detailText.Text = table.concat(out, "\n")
-                    touchEspActive = true
+                    touchState = 1
                     touchBtn.Text = "📍 PLACE ESP"
                 end
             end)
+            return
+        end
+        -- state 1: place markers on top 15 only (anti-lag)
+        touchAnchorEspClear()
+        local top = {}
+        for i = 1, math.min(15, #lastTouchFound) do
+            top[i] = lastTouchFound[i]
+        end
+        local ok, err = pcall(function()
+            touchAnchorEspRun(top, Color3.fromRGB(255, 170, 0))
+        end)
+        if ok then
+            touchState = 2
+            touchBtn.Text = "🧹 CLEAR ESP"
+            detailText.Text = string.format(
+                "📍 ESP placed on top %d anchors (of %d found).\nclick again to clear.",
+                #top, #lastTouchFound)
         else
-            -- ESP phase: place markers on top 15 only (anti-lag)
-            touchEspActive = false
-            touchBtn.Text = "🔍 TOUCH ANCHORS"
-            touchAnchorEspClear()
-            local top = {}
-            for i = 1, math.min(15, #lastTouchFound) do
-                top[i] = lastTouchFound[i]
-            end
-            local ok, err = pcall(function()
-                touchAnchorEspRun(top, Color3.fromRGB(255, 170, 0))
-            end)
-            if ok then
-                detailText.Text = string.format("📍 ESP placed on top %d anchors (of %d found).\nhit 🔍 TOUCH ANCHORS to re-scan and clear.", #top, #lastTouchFound)
-            else
-                detailText.Text = "📍 ESP placement errored: " .. tostring(err):sub(1, 200)
-            end
+            touchState = 0
+            touchBtn.Text = touchBaseLabel
+            detailText.Text = "📍 ESP placement errored: " .. tostring(err):sub(1, 200)
         end
     end)
 

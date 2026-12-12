@@ -239,6 +239,9 @@
     v20.37.0: token-named leads are deduped per token (max 4) — "kitchen" in a
                cooking game produced a dozen identical leads. The walkthrough
                header now says it is generated, not a real wiki guide.
+    v20.37.1: "TRANSFER-DATA" teleport candidates require a real TeleportService
+               call and skip admin consoles (Cmdr registered a
+               SetTeleportSetting command and looked like a subplace bypass).
 --]]
 
 local HttpService      = game:GetService("HttpService")
@@ -257,7 +260,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.37.0"
+local ANALYZER_VERSION = "v20.37.1"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -13508,8 +13511,22 @@ local function buildGui()
                 end
             end
 
-            -- pattern 5: SetTeleportSetting / TeleportInitFunction (data passed between places)
-            if src:find("SetTeleportSetting", 1, true) or src:find("TeleportInitFunction", 1, true) then
+            -- pattern 5: SetTeleportSetting / TeleportInitFunction (data passed
+            -- between places). v20.37.1: require a real TeleportService call in
+            -- the same script and skip admin consoles — Cmdr's dispatcher merely
+            -- registers a "SetTeleportSetting" command and was being reported as
+            -- a teleport bypass.
+            local lowName = scriptName:lower()
+            local adminScript = lowName:find("cmdr", 1, true) ~= nil
+                or lowName:find("admin", 1, true) ~= nil
+            local usesTS = src:find("TeleportService", 1, true) ~= nil
+                or src:find("TeleportAsync", 1, true) ~= nil
+                or src:find("TeleportToPlaceInstance", 1, true) ~= nil
+                or src:find("TeleportToPrivateServer", 1, true) ~= nil
+                or src:find("ReserveServer", 1, true) ~= nil
+            if not adminScript and usesTS
+               and (src:find("SetTeleportSetting", 1, true)
+                    or src:find("TeleportInitFunction", 1, true)) then
                 local key = scriptName .. "TSet"
                 if not seen[key] then
                     seen[key] = true

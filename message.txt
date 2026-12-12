@@ -173,6 +173,9 @@
                World // Zero coords, so it showed nothing in other games).
     v20.27.7: ESP toggles — ESP COORDS hides on the second click; TOUCH ANCHORS
                hides on the third (scan → place → clear) with a CLEAR ESP label.
+    v20.27.8: ESP COORDS live-scans within 800 studs when there is no scan data,
+               markers are pcall-built and parented before their GUI (never
+               blank), and the toggle labels are plain HIDE ESP / CLEAR ESP.
 --]]
 
 local HttpService      = game:GetService("HttpService")
@@ -191,7 +194,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.27.7"
+local ANALYZER_VERSION = "v20.27.8"
 
 -- v20.27.4: LITE_MODE skips the two native-risk passes (script decompile and
 -- GC scanning). Auto-enabled on very large maps; override with _G.BA_LITE=false.
@@ -12182,6 +12185,7 @@ local function buildGui()
 
     local function coordEspMark(pos, label, color)
         if not pos or not pos.X then return end
+        local col = color or Color3.fromRGB(0, 255, 255)
         local m = Instance.new("Model")
         m.Name = "__gr_coord_esp"
 
@@ -12190,51 +12194,60 @@ local function buildGui()
         part.Position = pos
         part.Anchored = true
         part.CanCollide = false
+        pcall(function() part.CanQuery = false; part.CanTouch = false end)
         part.Transparency = 0.35
-        part.Color = color or Color3.fromRGB(0, 255, 255)
+        part.Color = col
         part.Material = Enum.Material.Neon
         part.Parent = m
 
-        local h = Instance.new("Highlight")
-        h.FillColor = color or Color3.fromRGB(0, 255, 255)
-        h.FillTransparency = 0.6
-        h.OutlineColor = color or Color3.fromRGB(0, 255, 255)
-        h.OutlineTransparency = 0
-        h.Adornee = part
-        h.Parent = m
-
-        local bb = Instance.new("BillboardGui")
-        bb.Size = UDim2.new(0, 110, 0, 20)
-        bb.StudsOffset = Vector3.new(0, 3.5, 0)
-        bb.AlwaysOnTop = true
-        bb.Adornee = part
-        bb.Parent = part
-
-        local tl = Instance.new("TextLabel")
-        tl.Size = UDim2.new(1, 0, 1, 0)
-        tl.BackgroundTransparency = 1
-        tl.Text = tostring(label or "")
-        tl.TextColor3 = color or Color3.fromRGB(0, 255, 255)
-        tl.TextStrokeTransparency = 0
-        tl.TextScaled = true
-        tl.Parent = bb
-
+        -- parent the marker FIRST so it exists even if GUI classes fail
         m.Parent = workspace
+
+        pcall(function()
+            local h = Instance.new("Highlight")
+            h.FillColor = col
+            h.FillTransparency = 0.6
+            h.OutlineColor = col
+            h.OutlineTransparency = 0
+            h.Adornee = part
+            h.Parent = m
+        end)
+
+        pcall(function()
+            local bb = Instance.new("BillboardGui")
+            bb.Size = UDim2.new(0, 110, 0, 20)
+            bb.StudsOffset = Vector3.new(0, 3.5, 0)
+            bb.AlwaysOnTop = true
+            bb.Adornee = part
+            bb.Parent = part
+
+            local tl = Instance.new("TextLabel")
+            tl.Size = UDim2.new(1, 0, 1, 0)
+            tl.BackgroundTransparency = 1
+            tl.Text = tostring(label or "")
+            tl.TextColor3 = col
+            tl.TextStrokeTransparency = 0
+            tl.TextScaled = true
+            tl.Parent = bb
+        end)
+
         table.insert(coordEspModels, m)
     end
 
     local function coordEspRun(coords, color, labelPrefix)
         coordEspClear()
+        local placed = 0
         for i, c in ipairs(coords or {}) do
             local p
             if type(c) == "table" and c.X then p = c end
             if type(c) == "table" and c.pos and c.pos.X then p = c.pos end
             if p then
                 local lbl = (type(c) == "table" and c.label) or ((labelPrefix or "ESP") .. " #" .. i)
-                coordEspMark(p, lbl, color)
+                local ok = pcall(coordEspMark, p, lbl, color)
+                if ok then placed = placed + 1 end
             end
         end
-        detailText.Text = string.format("📍 Coord ESP · %d markers placed", #coordEspModels)
+        detailText.Text = string.format("📍 Coord ESP · %d/%d markers placed", placed, #(coords or {}))
     end
 
     -- ========================================================================
@@ -12253,6 +12266,7 @@ local function buildGui()
 
     local function touchAnchorEspMark(pos, label, color)
         if not pos or not pos.X then return end
+        local col = color or Color3.fromRGB(255, 170, 0)
         local m = Instance.new("Model")
         m.Name = "__gr_touch_anchor"
 
@@ -12261,36 +12275,43 @@ local function buildGui()
         part.Position = pos
         part.Anchored = true
         part.CanCollide = false
+        pcall(function() part.CanQuery = false; part.CanTouch = false end)
         part.Transparency = 0.3
-        part.Color = color or Color3.fromRGB(255, 170, 0)
+        part.Color = col
         part.Material = Enum.Material.Neon
         part.Parent = m
 
-        local h = Instance.new("Highlight")
-        h.FillColor = color or Color3.fromRGB(255, 170, 0)
-        h.FillTransparency = 0.5
-        h.OutlineColor = color or Color3.fromRGB(255, 170, 0)
-        h.OutlineTransparency = 0
-        h.Adornee = part
-        h.Parent = m
-
-        local bb = Instance.new("BillboardGui")
-        bb.Size = UDim2.new(0, 140, 0, 24)
-        bb.StudsOffset = Vector3.new(0, 4, 0)
-        bb.AlwaysOnTop = true
-        bb.Adornee = part
-        bb.Parent = part
-
-        local tl = Instance.new("TextLabel")
-        tl.Size = UDim2.new(1, 0, 1, 0)
-        tl.BackgroundTransparency = 1
-        tl.Text = tostring(label or "TOUCH ANCHOR")
-        tl.TextColor3 = color or Color3.fromRGB(255, 170, 0)
-        tl.TextStrokeTransparency = 0
-        tl.TextScaled = true
-        tl.Parent = bb
-
+        -- parent the marker FIRST so it exists even if GUI classes fail
         m.Parent = workspace
+
+        pcall(function()
+            local h = Instance.new("Highlight")
+            h.FillColor = col
+            h.FillTransparency = 0.5
+            h.OutlineColor = col
+            h.OutlineTransparency = 0
+            h.Adornee = part
+            h.Parent = m
+        end)
+
+        pcall(function()
+            local bb = Instance.new("BillboardGui")
+            bb.Size = UDim2.new(0, 140, 0, 24)
+            bb.StudsOffset = Vector3.new(0, 4, 0)
+            bb.AlwaysOnTop = true
+            bb.Adornee = part
+            bb.Parent = part
+
+            local tl = Instance.new("TextLabel")
+            tl.Size = UDim2.new(1, 0, 1, 0)
+            tl.BackgroundTransparency = 1
+            tl.Text = tostring(label or "TOUCH ANCHOR")
+            tl.TextColor3 = col
+            tl.TextStrokeTransparency = 0
+            tl.TextScaled = true
+            tl.Parent = bb
+        end)
+
         table.insert(touchAnchorEspModels, m)
     end
 
@@ -22523,6 +22544,36 @@ local function buildGui()
             detailText.Text = "📍 Coord ESP cleared."
             return
         end
+        -- v20.27.8: if no scan data, live-scan near the player so ESP is never blank
+        if not LAST_COORD_ANCHORS or #LAST_COORD_ANCHORS == 0 then
+            local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+            local center = hrp and hrp.Position or Vector3.new(0, 0, 0)
+            local list, seenP, n = {}, {}, 0
+            for _, d in ipairs(workspaceDescendants()) do
+                n = n + 1
+                if n > 20000 or #list >= 40 then break end
+                if d:IsA("BasePart") then
+                    local p = d.Position
+                    if (p - center).Magnitude <= 800 then
+                        local isPrompt = d:FindFirstChildOfClass("ProximityPrompt") ~= nil
+                        local isClick = d:FindFirstChildOfClass("ClickDetector") ~= nil
+                        if d.Transparency >= 0.95 or isPrompt or isClick then
+                            local key = string.format("%d,%d,%d",
+                                math.floor(p.X / 4), math.floor(p.Y / 4), math.floor(p.Z / 4))
+                            if not seenP[key] then
+                                seenP[key] = true
+                                list[#list + 1] = { pos = p, label = d.Name:sub(1, 24) }
+                            end
+                        end
+                    end
+                end
+            end
+            if #list > 0 then LAST_COORD_ANCHORS = list end
+        end
+        if not LAST_COORD_ANCHORS or #LAST_COORD_ANCHORS == 0 then
+            detailText.Text = "📍 Coord ESP · no anchors found.\nRun Deep Analyze first, or stand near the quest area and click again."
+            return
+        end
         if LAST_COORD_ANCHORS and #LAST_COORD_ANCHORS > 0 then
             coordEspRun(LAST_COORD_ANCHORS, Color3.fromRGB(255, 0, 255), "SCAN")
         else
@@ -22550,7 +22601,7 @@ local function buildGui()
             coordEspRun(wzCoords, Color3.fromRGB(255, 0, 255), "WZ")
         end
         coordEspShown = true
-        coordBtn.Text = "🧹 HIDE COORDS"
+        coordBtn.Text = "HIDE ESP"
     end)
 
     local touchState = 0   -- 0 idle · 1 scanned (place) · 2 markers shown (clear)
@@ -22622,7 +22673,7 @@ local function buildGui()
         end)
         if ok then
             touchState = 2
-            touchBtn.Text = "🧹 CLEAR ESP"
+            touchBtn.Text = "CLEAR ESP"
             detailText.Text = string.format(
                 "📍 ESP placed on top %d anchors (of %d found).\nclick again to clear.",
                 #top, #lastTouchFound)

@@ -164,6 +164,9 @@
                GetDescendants recursion), every remaining raw GetDescendants
                routed through safeDescendants, and GC scans use functions-only
                getgc(false) with 15k / 3s caps.
+    v20.27.4: crash breadcrumb (last phase written to reports/last_phase.txt) +
+               LITE MODE (skips decompile/GC) auto-enabled on maps >35k
+               instances; override with _G.BA_LITE=false.
 --]]
 
 local HttpService      = game:GetService("HttpService")
@@ -182,7 +185,11 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.27.3"
+local ANALYZER_VERSION = "v20.27.4"
+
+-- v20.27.4: LITE_MODE skips the two native-risk passes (script decompile and
+-- GC scanning). Auto-enabled on very large maps; override with _G.BA_LITE=false.
+LITE_MODE = (_G.BA_LITE == true)
 
 -- v20.18.4: generic badge words must not drive matching. "event" alone matched
 -- 60 BreakEvent/DarknessPart props and 10 remotes on the RB Battles badge.
@@ -266,6 +273,21 @@ function playerGuiDescendants()
     local list = safeDescendants(pg, 6000, 1.0)
     _pgCache, _pgCacheAt, _pgCachePlace = list, os.clock(), PlaceId
     return list
+end
+
+-- v20.27.4: crash breadcrumb. A native client crash leaves the last phase on
+-- disk at BadgeAnalyzer/reports/last_phase.txt.
+local _lastPhaseWrote = nil
+function _phaseTrace(msg)
+    msg = tostring(msg or "?")
+    if msg == _lastPhaseWrote then return end
+    _lastPhaseWrote = msg
+    pcall(function()
+        local dir = "BadgeAnalyzer/reports"
+        if not isfolder(dir) then makefolder(dir) end
+        writefile(dir .. "/last_phase.txt",
+            msg .. "  @ " .. os.date("%H:%M:%S") .. "  " .. ANALYZER_VERSION)
+    end)
 end
 
 -- v20.18.2: one workspace snapshot per analysis. DTI/World Zero have enough
@@ -5077,6 +5099,7 @@ function DeepGC.scanConstants(opts)
     opts = opts or {}
     local maxItems = opts.maxItems or 200
     local findings = { codes = {}, attrNames = {}, remoteNames = {}, pathHints = {} }
+    if LITE_MODE then return findings end
     local seenCode, seenAttr, seenRem, seenPath = {}, {}, {}, {}
     local gcOk, gc = pcall(getgc, false)
     if not gcOk or type(gc) ~= "table" then return findings end
@@ -5142,6 +5165,7 @@ end
 -- ALL constants from those functions — those are the badge's associated data.
 function DeepGC.findBadgeAssociatedConstants(badgeId)
     local results = {}
+    if LITE_MODE then return results end
     local gcOk, gc = pcall(getgc, false)
     if not gcOk or type(gc) ~= "table" then return results end
     if #gc > 150000 then return results end
@@ -5194,6 +5218,7 @@ end
 function DeepGC.inspectLoadedModules(opts)
     opts = opts or {}
     local out = {}
+    if LITE_MODE then return out end
     local getModules = getloadedmodules
     if not getModules then return out end
     local ok, mods = pcall(getModules)
@@ -8981,6 +9006,7 @@ local SEARCH_ROOTS = {
 local sourceCache = setmetatable({}, { __mode = "k" })
 
 function safeSource(inst)
+    if LITE_MODE then return nil end
     local cached = sourceCache[inst]
     if cached ~= nil then return cached or nil end
     local src
@@ -9507,6 +9533,7 @@ end
 
 function scanClosures(badgeId, progress, cancelled)
     local hits = {}
+    if LITE_MODE then return hits end
     progress(0, 1)
     yield()
     local okGc, gc = pcall(getgc, false)
@@ -11294,7 +11321,7 @@ local function buildGui()
 
     local function setProgress(frac, label)
         statusFill.Size = UDim2.new(math.clamp(frac, 0, 1), 0, 1, 0)
-        if label then detailText.Text = label end
+        if label then detailText.Text = label; _phaseTrace(label) end
     end
 
     local function addBadgeToList(b)
@@ -18840,6 +18867,12 @@ local function buildGui()
         -- AUTO-SCALE caps based on game size
         setProgress(0.02, "auto-scaling caps · probing game size...")
         autoScaleCaps()
+        -- v20.27.4: auto-lite on very large maps unless explicitly overridden
+        if _G.BA_LITE == nil and #workspaceDescendants() > 35000 then
+            LITE_MODE = true
+        end
+        setProgress(0.03, LITE_MODE and "LITE MODE (large map): decompile/GC skipped"
+            or "phase 1/7: scanning scripts...")
 
         if not cachedScripts then
             cachedScripts = collectScripts(function(n)
@@ -21035,6 +21068,9 @@ local function buildGui()
                 if line and #line > 0 then push(line) end
             end
             if solPath then push("   💾 solution saved → " .. solPath) end
+            if LITE_MODE then
+                push("   ⚡ LITE MODE — decompile + GC scans skipped (large map). set _G.BA_LITE=false to force full.")
+            end
             push("")
             if cold._tokenSource then
                 local tokPreview = {}

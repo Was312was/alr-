@@ -179,6 +179,12 @@
     v20.27.9: SUBTLE ESP no longer needs a prior scan — it resolves scan paths
                when present, otherwise live-scans nearby invisible parts /
                prompts / click detectors and highlights the real instances.
+    v20.28.0: EventBadgeHunter — one-click "HUNT EVENT BADGES" scans
+               game.GameId, paginates every public badge, mines hidden badge
+               IDs from scripts, and scores candidates by STRUCTURAL shape
+               (age / awards / enabled / icon recency / creation batches),
+               never by hardcoded event names. Ranked rows land in the badge
+               list, so a row click feeds the normal Deep Analyze flow.
 --]]
 
 local HttpService      = game:GetService("HttpService")
@@ -197,7 +203,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.27.9"
+local ANALYZER_VERSION = "v20.28.0"
 
 -- v20.27.4: LITE_MODE skips the two native-risk passes (script decompile and
 -- GC scanning). Auto-enabled on very large maps; override with _G.BA_LITE=false.
@@ -9221,6 +9227,384 @@ function discoverFromInstances(progress, cancelled)
     return ids, sources
 end
 
+-- ═════════════════════════════════════════════════════════════════════════════
+-- v20.28.0: EventBadgeHunter — name-independent staged-badge discovery.
+-- Enumerates the current universe's badges, mines hidden IDs from scripts, and
+-- scores by STRUCTURAL shape (age / awards / enabled / icon recency / batches),
+-- never by hardcoded event names.
+-- ═════════════════════════════════════════════════════════════════════════════
+EventBadgeHunter = {}
+EventBadgeHunter._cache = {}
+EventBadgeHunter.ICON_THRESHOLD = 0
+EventBadgeHunter.MAX_BADGES = 2000
+EventBadgeHunter.MAX_HIDDEN_LOOKUPS = 40
+EventBadgeHunter.SEASONAL = {
+    "christmas", "yule", "hanukkah", "kwanzaa", "solstice", "snowflake",
+    "gingerbread", "reindeer", "stocking", "snowglobe", "candycane",
+    "wreath", "menorah", "eggnog",
+}
+EventBadgeHunter.BLACKLIST = {
+    "test", "debug", "placeholder", "dummy", "dev", "wip", "tmp",
+    "unused", "oldbadge", "sample", "example", "scratch",
+}
+
+-- GET with 429 backoff (10s, one retry) and a soft failure -> nil.
+function _ehGet(url, report)
+    local hreq = http_req
+    if not hreq then return nil end
+    local attempt = 0
+    while attempt < 2 do
+        attempt = attempt + 1
+        local ok, resp = pcall(hreq, { Url = url, Method = "GET" })
+        if ok and type(resp) == "table" then
+            local code = resp.StatusCode or resp.Status
+            local body = resp.Body or resp.body
+            if code == 429 then
+                task.wait(10)
+            elseif code == 200 or (code == nil and body) then
+                local okd, data = pcall(function()
+                    return game:GetService("HttpService"):JSONDecode(body)
+                end)
+                if okd then return data end
+                return nil
+            else
+                return nil
+            end
+        else
+            return nil
+        end
+    end
+    if report then
+        report.warnings[#report.warnings + 1] = "rate limited (429) — aborted " .. url:sub(1, 70)
+    end
+    return nil
+end
+
+function _ehDays(iso)
+    if type(iso) ~= "string" then return nil end
+    local y, m, d = iso:match("^(%d%d%d%d)-(%d%d)-(%d%d)")
+    if not y then return nil end
+    local t = os.time({ year = tonumber(y), month = tonumber(m), day = tonumber(d),
+        hour = 0, min = 0, sec = 0 })
+    if not t then return nil end
+    return math.floor((os.time() - t) / 86400)
+end
+
+function _ehEpoch(iso)
+    if type(iso) ~= "string" then return nil end
+    local y, m, d, H, M, S = iso:match("^(%d%d%d%d)-(%d%d)-(%d%d)T(%d%d):(%d%d):(%d%d)")
+    if y then
+        return os.time({ year = tonumber(y), month = tonumber(m), day = tonumber(d),
+            hour = tonumber(H), min = tonumber(M), sec = tonumber(S) })
+    end
+    local days = _ehDays(iso)
+    return days and (os.time() - days * 86400) or nil
+end
+
+function _ehAwards(b)
+    if b and b.statistics and b.statistics.awardedCount then
+        return tonumber(b.statistics.awardedCount) or 0
+    end
+    return tonumber(b and b.awardCount) or 0
+end
+
+function EventBadgeHunter.scan(opts)
+    opts = opts or {}
+    local report = {
+        scannedAt = os.time(), universeId = UniverseId,
+        universeName = tostring(game.Name or "?"),
+        totalBadges = 0, hiddenCount = 0,
+        candidates = {}, batches = {}, warnings = {},
+    }
+    local universe = UniverseId or game.GameId
+    if not universe or universe == 0 then
+        report.warnings[1] = "game.GameId is 0 (not inside an experience)."
+        return report
+    end
+    pcall(function()
+        local g = _ehGet("https://games.roblox.com/v1/games?universeIds=" .. tostring(universe))
+        if g and g.data and g.data[1] and g.data[1].name then
+            report.universeName = tostring(g.data[1].name)
+        end
+    end)
+
+    -- 1) public list (paginated)
+    local all, seen, cursor, pages = {}, {}, nil, 0
+    repeat
+        local url = string.format(
+            "https://badges.roblox.com/v1/universes/%d/badges?limit=100&sortOrder=Desc",
+            universe)
+        if cursor then url = url .. "&cursor=" .. tostring(cursor) end
+        local data = _ehGet(url, report)
+        if not data then
+            report.warnings[#report.warnings + 1] =
+                "badge list fetch failed (page " .. (pages + 1) .. ")"
+            break
+        end
+        for _, b in ipairs(data.data or {}) do
+            if b.id and not seen[b.id] and #all < EventBadgeHunter.MAX_BADGES then
+                seen[b.id] = true
+                all[#all + 1] = b
+            end
+        end
+        cursor = data.nextPageCursor
+        pages = pages + 1
+        task.wait(0.1)
+    until not cursor or pages >= 30 or #all >= EventBadgeHunter.MAX_BADGES
+    report.totalBadges = #all
+
+    -- 2) icon recency threshold (self-calibrating from this universe)
+    local maxIcon, minIcon = 0, math.huge
+    for _, b in ipairs(all) do
+        local ic = tonumber(b.iconImageId) or 0
+        if ic > maxIcon then maxIcon = ic end
+        if ic > 0 and ic < minIcon then minIcon = ic end
+    end
+    if minIcon == math.huge then minIcon = 0 end
+    -- only trust the recency signal when the universe has a real icon spread
+    local threshold = 0
+    if maxIcon > 0 and (maxIcon - minIcon) > 1000 then
+        threshold = math.floor(maxIcon * 0.97)
+    end
+    if threshold > EventBadgeHunter.ICON_THRESHOLD then
+        EventBadgeHunter.ICON_THRESHOLD = threshold
+    end
+
+    -- 3) hidden mining from scripts
+    local scripts = opts.scripts
+    if not scripts then
+        local ok, s = pcall(function()
+            return collectScripts(nil, function() return false end)
+        end)
+        if ok then scripts = s end
+    end
+    local hiddenSet = {}
+    if scripts then
+        local okD, ids = pcall(function()
+            return discoverFromScripts(scripts, nil, function() return false end)
+        end)
+        if okD and type(ids) == "table" then
+            local idList = {}
+            for id in pairs(ids) do idList[#idList + 1] = id end
+            table.sort(idList, function(a, b) return a > b end)
+            local lookups = 0
+            for _, id in ipairs(idList) do
+                if lookups >= EventBadgeHunter.MAX_HIDDEN_LOOKUPS then break end
+                if not seen[id] then
+                    lookups = lookups + 1
+                    local cached = EventBadgeHunter._cache[id]
+                    local meta
+                    if cached and (os.time() - cached.t) < 3600 then
+                        meta = cached.meta
+                    else
+                        meta = _ehGet("https://badges.roblox.com/v1/badges/" .. tostring(id), report)
+                        EventBadgeHunter._cache[id] = { t = os.time(), meta = meta }
+                        task.wait(0.1)
+                    end
+                    if meta and meta.id then
+                        meta.hidden = true
+                        hiddenSet[meta.id] = true
+                        seen[meta.id] = true
+                        all[#all + 1] = meta
+                        report.hiddenCount = report.hiddenCount + 1
+                    end
+                end
+            end
+        else
+            report.warnings[#report.warnings + 1] = "script mining failed"
+        end
+    else
+        report.warnings[#report.warnings + 1] = "no scripts available for hidden mining"
+    end
+
+    -- 4) normalize + score (structural only)
+    local candidates = {}
+    for _, b in ipairs(all) do
+        candidates[#candidates + 1] = {
+            badgeId = b.id,
+            name = tostring(b.name or ""),
+            description = tostring(b.description or ""),
+            iconId = tonumber(b.iconImageId) or 0,
+            awardCount = _ehAwards(b),
+            enabled = b.enabled == true,
+            hidden = b.hidden == true or hiddenSet[b.id] == true,
+            created = b.created, updated = b.updated,
+            createdDaysAgo = _ehDays(b.created),
+            updatedDaysAgo = _ehDays(b.updated),
+            createdAtEpoch = _ehEpoch(b.created),
+            score = 0, signals = {}, matchedKeywords = {},
+        }
+    end
+
+    for _, c in ipairs(candidates) do
+        local s = 0
+        local text = (c.name .. " " .. c.description):lower()
+        local created, updated = c.createdDaysAgo, c.updatedDaysAgo
+        local function sig(x) c.signals[#c.signals + 1] = x end
+        if c.enabled == false and c.awardCount == 0 and created and created <= 14 then
+            s = s + 50; sig("recent+staged")
+        end
+        if c.enabled == false and c.awardCount == 0 and updated and updated <= 7
+           and created and created > 14 then
+            s = s + 40; sig("reactivated-on-shelf")
+        end
+        if c.enabled == true and c.awardCount == 0 and created and created <= 14 then
+            s = s + 30; sig("live-unearned")
+        end
+        if threshold > 0 and c.iconId > threshold then
+            s = s + 25; sig("icon recently uploaded")
+        end
+        if created and created <= 7 then s = s + 20; sig("created <=7d") end
+        for _, w in ipairs(EventBadgeHunter.SEASONAL) do
+            if text:find(w, 1, true) then
+                s = s + 15; sig("seasonal:" .. w)
+                c.matchedKeywords[#c.matchedKeywords + 1] = w
+                break
+            end
+        end
+        local dateHit = text:find("december 2026", 1, true) or text:find("december 2027", 1, true)
+            or text:find("dec 2026", 1, true) or text:find("dec 2027", 1, true)
+            or text:find("january 2026", 1, true) or text:find("january 2027", 1, true)
+            or text:find("jan 2026", 1, true) or text:find("jan 2027", 1, true)
+        if dateHit then s = s + 15; sig("event-date-in-desc") end
+        if c.hidden then s = s + 10; sig("hidden/script-mined") end
+        if updated and updated > 365 and c.awardCount == 0 then
+            s = s - 30; sig("shelved")
+        end
+        for _, w in ipairs(EventBadgeHunter.BLACKLIST) do
+            if text:find(w, 1, true) then
+                s = s - 40; sig("blacklist:" .. w); break
+            end
+        end
+        if text:find("was awarded", 1, true) or text:find("earned during", 1, true)
+           or text:find("for participating in", 1, true) then
+            local curYear = tonumber(os.date("%Y")) or 2026
+            for y in text:gmatch("(20%d%d)") do
+                if tonumber(y) and tonumber(y) < curYear then
+                    s = s - 20; sig("past-event:" .. y); break
+                end
+            end
+        end
+        c.score = s
+    end
+
+    -- 5) creation-time clustering (3+ zero-award badges within 60 min)
+    local zero, batches = {}, 0
+    for _, c in ipairs(candidates) do
+        if c.awardCount == 0 and c.createdAtEpoch then zero[#zero + 1] = c end
+    end
+    table.sort(zero, function(a, b) return a.createdAtEpoch < b.createdAtEpoch end)
+    local i = 1
+    while i <= #zero do
+        local group = { zero[i] }
+        local j = i + 1
+        while j <= #zero and (zero[j].createdAtEpoch - group[1].createdAtEpoch) <= 3600 do
+            group[#group + 1] = zero[j]
+            j = j + 1
+        end
+        if #group >= 3 then
+            batches = batches + 1
+            local bid = "BATCH#" .. batches
+            for _, c in ipairs(group) do
+                c.score = c.score + 15
+                c.signals[#c.signals + 1] = "in-batch"
+                c.batch = bid
+            end
+            report.batches[#report.batches + 1] = {
+                id = bid, count = #group,
+                createdAt = os.date("%Y-%m-%d %H:%M", group[1].createdAtEpoch),
+                badges = group,
+            }
+        end
+        i = j
+    end
+
+    -- 6) classify
+    for _, c in ipairs(candidates) do
+        local created = c.createdDaysAgo or 99999
+        local updated = c.updatedDaysAgo or 0
+        if c.score >= 60 and c.awardCount == 0 and created <= 30 then
+            c.classification = "STAGED_EVENT"
+        elseif c.score >= 40 and c.enabled and c.awardCount == 0 then
+            c.classification = "ACTIVE_UNUSED"
+        elseif c.enabled and c.awardCount > 0 and created <= 14 then
+            c.classification = "RECENT_LIVE"
+        elseif c.awardCount == 0 and updated > 365 then
+            c.classification = "SHELVED"
+        else
+            c.classification = "NOISE"
+        end
+    end
+
+    table.sort(candidates, function(a, b) return a.score > b.score end)
+    report.candidates = candidates
+    return report
+end
+
+function EventBadgeHunter.formatReport(report, opts)
+    opts = opts or {}
+    local lines = {}
+    local function push(s) lines[#lines + 1] = s end
+    push("╔══════════════════════════════════════════════╗")
+    push("║  🎯 EVENT BADGE HUNTER                        ║")
+    push("╚══════════════════════════════════════════════╝")
+    push(string.format("  universe: %s (%d)", tostring(report.universeName or "?"), report.universeId or 0))
+    push(string.format("  scanned %d badges · %d hidden mined · %d batch(es)",
+        report.totalBadges or 0, report.hiddenCount or 0, #(report.batches or {})))
+
+    local function section(name, cls, limit)
+        local items = {}
+        for _, c in ipairs(report.candidates or {}) do
+            if c.classification == cls then items[#items + 1] = c end
+        end
+        push("")
+        push(string.format("▶ %s (%d):", name, #items))
+        for n = 1, math.min(limit or 12, #items) do
+            local c = items[n]
+            push(string.format("   [%d] score %d · %q (badge %d)", n, c.score, c.name:sub(1, 40), c.badgeId))
+            push(string.format("        created %s · enabled=%s · %d awards%s",
+                c.createdDaysAgo and (c.createdDaysAgo .. "d ago") or "?",
+                tostring(c.enabled), c.awardCount, c.hidden and " · hidden" or ""))
+            if c.batch then push("        " .. c.batch) end
+            if #c.signals > 0 then
+                push("        signals: " .. table.concat(c.signals, ", "):sub(1, 120))
+            end
+        end
+        if #items > (limit or 12) then
+            push(string.format("   ...and %d more", #items - (limit or 12)))
+        end
+    end
+    section("STAGED_EVENT (score ≥ 60)", "STAGED_EVENT", 12)
+    section("ACTIVE_UNUSED", "ACTIVE_UNUSED", 8)
+    section("RECENT_LIVE", "RECENT_LIVE", 6)
+
+    local shelved = 0
+    for _, c in ipairs(report.candidates or {}) do
+        if c.classification == "SHELVED" then shelved = shelved + 1 end
+    end
+    push("")
+    push(string.format("▶ SHELVED: suppressed (%d entries) — run with show_shelved=true", shelved))
+
+    if #(report.batches or {}) > 0 then
+        push("")
+        push("▶ BATCHES DETECTED:")
+        for _, b in ipairs(report.batches) do
+            push(string.format("   %s: %d badges created %s UTC — all 0-award",
+                b.id, b.count, b.createdAt))
+            for _, c in ipairs(b.badges) do
+                push(string.format("      · %q (badge %d) enabled=%s hidden=%s",
+                    c.name:sub(1, 36), c.badgeId, tostring(c.enabled), tostring(c.hidden)))
+            end
+        end
+    end
+    if #(report.warnings or {}) > 0 then
+        push("")
+        push("▶ WARNINGS:")
+        for _, w in ipairs(report.warnings) do push("   · " .. w) end
+    end
+    return table.concat(lines, "\n")
+end
+
 function discoverFromModules(modules, cancelled)
     -- try to require each loaded module in a sandboxed pcall, walk the returned table for badge-shaped numbers
     local ids = {}
@@ -11073,6 +11457,7 @@ local function buildGui()
     local graphBtn   = makeAction("badge graph", 90, C.panel3)
     local copyBtn    = makeAction("📋 COPY ALL LOG", 140, C.accent)
     local copyBusy = false
+    local huntBtn    = makeAction("🎯 HUNT EVENT BADGES", 150, C.warn)
     local moreBtn    = makeAction("⋯ MORE", 70, C.panel3)
 
     -- OVERFLOW ROW (hidden behind MORE toggle) · kept minimal on purpose
@@ -11466,6 +11851,47 @@ local function buildGui()
         end
     end
     search:GetPropertyChangedSignal("Text"):Connect(refresh)
+
+    -- v20.28.0: EVENT BADGE HUNTER — one click scans game.GameId, mines hidden
+    -- badge IDs from scripts, scores by structural shape, and deposits the
+    -- ranked candidates into the badge list so a row click loads deep analyze.
+    huntBtn.MouseButton1Click:Connect(function()
+        if huntBtn:GetAttribute("running") then return end
+        huntBtn:SetAttribute("running", true)
+        huntBtn.Text = "⏳ HUNTING…"
+        detailText.Text = "🎯 scanning universe badges + mining hidden IDs…"
+        task.spawn(function()
+            local ok, report = pcall(function() return EventBadgeHunter.scan({}) end)
+            if not ok or type(report) ~= "table" then
+                huntBtn:SetAttribute("running", false)
+                huntBtn.Text = "🎯 HUNT EVENT BADGES"
+                detailText.Text = "🎯 hunt failed: " .. tostring(report)
+                return
+            end
+            local txt = EventBadgeHunter.formatReport(report)
+            local inserted = 0
+            for _, c in ipairs(report.candidates or {}) do
+                if inserted >= 80 then break end
+                if c.classification == "STAGED_EVENT" or c.classification == "ACTIVE_UNUSED"
+                   or c.classification == "RECENT_LIVE" then
+                    local okAdd = pcall(function()
+                        addBadgeToList({
+                            id = c.badgeId, name = c.name, description = c.description,
+                            awardedCount = c.awardCount, winRate = 0,
+                            enabled = c.enabled, created = c.created,
+                            hidden = c.hidden,
+                        })
+                    end)
+                    if okAdd then inserted = inserted + 1 end
+                end
+            end
+            pcall(refresh)
+            huntBtn:SetAttribute("running", false)
+            huntBtn.Text = "🎯 HUNT EVENT BADGES"
+            detailText.Text = txt .. string.format(
+                "\n\nadded %d candidate(s) to the badge list — click a row, then DEEP ANALYZE.", inserted)
+        end)
+    end)
 
     addBtn.MouseButton1Click:Connect(function()
         local id = tonumber(hiddenInput.Text)

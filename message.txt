@@ -245,6 +245,8 @@
     v20.38.0: location anchors cap at 4 per token and in-place portals cap at 3
                per part name — "girl" matched every ITGIRLCHANDELIER mesh and
                one CLOSET model filled the portal list with 30 copies.
+    v20.38.1: avatar-editor hex/colour pickers are no longer reported as
+               code-entry boxes.
 --]]
 
 local HttpService      = game:GetService("HttpService")
@@ -263,7 +265,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.38.0"
+local ANALYZER_VERSION = "v20.38.1"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -4512,7 +4514,11 @@ function _isReadOnlyRemote(name)
 end
 
 -- v20.24.4: admin / dev consoles are never quest code-entry surfaces.
-ADMIN_TEXTBOX_PATHS = { "moderategui", "admingui", "devconsole", "moderationpanel" }
+-- v20.38.1: avatar-editor hex/colour pickers (EyelashColorPickerFrame.HexCodeBox,
+-- SkinTonePickerFrame.HexCodeBox, ThemeVoting) were listed as code boxes.
+ADMIN_TEXTBOX_PATHS = { "moderategui", "admingui", "devconsole", "moderationpanel",
+    "hexcodebox", "colorpickerframe", "skintonepicker", "eyelashcolorpicker",
+    "votingframe", "savedoutfits" }
 function _isAdminTextBox(path)
     local p = tostring(path or ""):lower()
     for _, s in ipairs(ADMIN_TEXTBOX_PATHS) do

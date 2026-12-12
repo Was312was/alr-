@@ -219,6 +219,10 @@
                CONFIRMED; a title-only match is QUEST_TABLE_MATCH (medium) and
                labelled "possible". Sharpshooter proved the need: a same-named
                MyPark quest ("Score 10 3-Pointers") was not the event route.
+    v20.33.0: DEEP AUTO-DISCOVER reads Rolimon's badge index first (10-minute
+               cache), so every badge in the game — disabled included — shows
+               up immediately; script/instance/module ids are merged afterwards
+               and the hunter reuses that pass instead of refetching.
 --]]
 
 local HttpService      = game:GetService("HttpService")
@@ -237,7 +241,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.32.1"
+local ANALYZER_VERSION = "v20.33.0"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -9456,12 +9460,57 @@ function _ehAwards(b)
     return tonumber(b and (b.awardCount or b.awardedCount)) or 0
 end
 
+-- v20.33.0: Rolimon's disabled-badge index, cached for 10 minutes so the
+-- badge finder can read it immediately and the hunter can reuse it.
+function EventBadgeHunter.rolimonsIds(rootPlaceId, report)
+    rootPlaceId = tonumber(rootPlaceId)
+    if not rootPlaceId or rootPlaceId <= 0 or not http_req then return {} end
+    local cache = EventBadgeHunter._rolimonsCache
+    if cache and cache.place == rootPlaceId and (os.time() - cache.at) < 600 then
+        return cache.ids
+    end
+    local body
+    local ok, resp = pcall(http_req, {
+        Url = "https://www.rolimons.com/game/" .. tostring(rootPlaceId),
+        Method = "GET",
+        Headers = { ["User-Agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) " ..
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0 Safari/537.36" },
+    })
+    if ok and type(resp) == "table"
+       and (resp.StatusCode == 200 or resp.Status == 200) then
+        body = resp.Body or resp.body
+    end
+    if type(body) ~= "string" then
+        if report then
+            report.warnings[#report.warnings + 1] =
+                "rolimons unavailable (blocked by Cloudflare or offline)"
+        end
+        return {}
+    end
+    local ids, uniq = {}, {}
+    for raw in body:gmatch("gamebadge/(%d%d%d%d%d%d%d%d%d+)") do
+        local n = tonumber(raw)
+        if n and not uniq[n] then
+            uniq[n] = true
+            ids[#ids + 1] = n
+            if #ids >= 400 then break end
+        end
+    end
+    EventBadgeHunter._rolimonsCache = { place = rootPlaceId, at = os.time(), ids = ids }
+    if #ids == 0 and report then
+        report.warnings[#report.warnings + 1] =
+            "rolimons page had no badge links (layout change?)"
+    end
+    return ids
+end
+
 function EventBadgeHunter.scan(opts)
     opts = opts or {}
     local report = {
         scannedAt = os.time(), universeId = UniverseId,
         universeName = tostring(game.Name or "?"),
-        totalBadges = 0, hiddenCount = 0, rolimonsCount = 0,
+        totalBadges = 0, hiddenCount = 0,
+        rolimonsCount = tonumber(opts.rolimonsAdded) or 0,
         candidates = {}, batches = {}, warnings = {},
     }
     local universe = UniverseId or game.GameId
@@ -9603,44 +9652,19 @@ function EventBadgeHunter.scan(opts)
     -- 3a) Rolimon's already indexes disabled badges the official list hides.
     -- Their game page is keyed by root place id; scrape the badge links and
     -- resolve each ID through the official API for authoritative metadata.
+    -- The finder honours opts.skipRolimons because it already ran this pass
+    -- up front (v20.33.0).
     local roliAdded = 0
-    if rootPlaceId and rootPlaceId > 0 then
-        local okR, body = pcall(function()
-            local resp = http_req({ Url = "https://www.rolimons.com/game/" .. tostring(rootPlaceId),
-                Method = "GET",
-                Headers = { ["User-Agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) " ..
-                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0 Safari/537.36" } })
-            if type(resp) == "table" and (resp.StatusCode == 200 or resp.Status == 200) then
-                return resp.Body or resp.body
+    if rootPlaceId and rootPlaceId > 0 and not opts.skipRolimons then
+        local ids = EventBadgeHunter.rolimonsIds(rootPlaceId, report)
+        for _, id in ipairs(ids) do
+            if roliLookups >= EventBadgeHunter.MAX_ROLIMONS_LOOKUPS then break end
+            if not seen[id] then
+                roliLookups = roliLookups + 1
+                if resolveHidden(id) then roliAdded = roliAdded + 1 end
             end
-            return nil
-        end)
-        if okR and type(body) == "string" then
-            local ids, uniq = {}, {}
-            for raw in body:gmatch("gamebadge/(%d%d%d%d%d%d%d%d%d+)") do
-                local n = tonumber(raw)
-                if n and not uniq[n] then
-                    uniq[n] = true
-                    ids[#ids + 1] = n
-                    if #ids >= 400 then break end
-                end
-            end
-            for _, id in ipairs(ids) do
-                if roliLookups >= EventBadgeHunter.MAX_ROLIMONS_LOOKUPS then break end
-                if not seen[id] then
-                    roliLookups = roliLookups + 1
-                    if resolveHidden(id) then roliAdded = roliAdded + 1 end
-                end
-            end
-            report.rolimonsCount = roliAdded
-            if #ids == 0 then
-                report.warnings[#report.warnings + 1] =
-                    "rolimons page had no badge links (layout change?)"
-            end
-        else
-            report.warnings[#report.warnings + 1] =
-                "rolimons unavailable (blocked by Cloudflare or offline)"
         end
+        report.rolimonsCount = roliAdded
     end
 
     -- 3b) fold in badges the existing on-load hidden finder already surfaced
@@ -12188,8 +12212,43 @@ local function buildGui()
     end)
 
     discoverBtn.MouseButton1Click:Connect(function()
-        detailText.Text = "DEEP DISCOVER: collecting scripts..."
+        detailText.Text = "DEEP DISCOVER: reading Rolimon's badge index..."
         task.spawn(function()
+            -- v20.33.0: Rolimon's first. It already indexes disabled/hidden
+            -- badges, so the list fills immediately; script/instance/module ids
+            -- are resolved afterwards and merged in.
+            local rootPlaceId = PlaceId
+            pcall(function()
+                local g = _ehGet("https://games.roblox.com/v1/games?universeIds=" ..
+                    tostring(UniverseId))
+                if g and g.data and g.data[1] and g.data[1].rootPlaceId then
+                    rootPlaceId = tonumber(g.data[1].rootPlaceId) or rootPlaceId
+                end
+            end)
+            local roliIds = EventBadgeHunter.rolimonsIds(rootPlaceId)
+            local roliAdded = 0
+            if #roliIds > 0 then
+                local known = {}
+                for _, b in ipairs(allBadges) do known[b.id] = true end
+                local todo = {}
+                for _, id in ipairs(roliIds) do
+                    if not known[id] then todo[#todo + 1] = id end
+                    if #todo >= 300 then break end
+                end
+                if #todo > 0 then
+                    detailText.Text = ("DEEP DISCOVER: rolimons %d ids · verifying %d...")
+                        :format(#roliIds, #todo)
+                    local verified = fetchBadgesBatch(todo, { max = 300 })
+                    for _, b in ipairs(verified) do
+                        if not b.awardingUniverseId or b.awardingUniverseId == UniverseId then
+                            if addBadgeToList(b) then roliAdded = roliAdded + 1 end
+                        end
+                    end
+                    pcall(refresh)
+                end
+            end
+
+            detailText.Text = "DEEP DISCOVER: collecting scripts..."
             cachedScripts = cachedScripts or collectScripts(function(n)
                 detailText.Text = ("collecting scripts [%d]"):format(n)
             end, function() return false end)
@@ -12238,6 +12297,8 @@ local function buildGui()
                 return EventBadgeHunter.scan({
                     known = allBadges,
                     scriptIds = scriptIds,
+                    skipRolimons = true,   -- already read at the top of this pass
+                    rolimonsAdded = roliAdded,
                     onProgress = function(stage, n)
                         detailText.Text = ("DEEP DISCOVER: hunting — %s (%d)"):format(stage, n)
                     end,
@@ -12277,6 +12338,7 @@ local function buildGui()
                 ("  belong to this universe: %d"):format(inUniverse),
                 ("  belong to other universes (foreign): %d"):format(foreign),
                 ("  added as new entries: %d"):format(newAdded),
+                ("rolimons index: %d ids · %d new entries"):format(#roliIds, roliAdded),
                 "",
                 "foreign badges are kept and marked blue — crossover references are legitimate signal.",
                 "if the badge you want still isn't in the list after this, it's probably:",

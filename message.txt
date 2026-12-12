@@ -204,6 +204,10 @@
                EventBadgeHunter.scan() stays callable headless.
     v20.30.1: discover passes its script-pass results into the hunter
                (opts.scriptIds), so the fold-in costs no second decompile pass.
+    v20.31.0: quest-noun matching is word/CamelCase-boundary aware. The old
+               substring test tagged Workspace.OldLobby.FloorBlocker as
+               "quest-named:orb" (floorBlocker contains "orb"), flooding the
+               report with fake leads on structural geometry.
 --]]
 
 local HttpService      = game:GetService("HttpService")
@@ -222,7 +226,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.30.1"
+local ANALYZER_VERSION = "v20.31.0"
 
 -- v20.27.4: LITE_MODE skips the two native-risk passes (script decompile and
 -- GC scanning). Auto-enabled on very large maps; override with _G.BA_LITE=false.
@@ -4186,9 +4190,31 @@ local QUESTY_REMOTE = {
     "progress","reward","hidden","solve","trigger","activate",
 }
 
-function _containsAny(nameLower, list)
+function _containsAny(nameLower, list, origName)
     for _, w in ipairs(list) do
-        if nameLower:find(w, 1, true) then return w end
+        if origName then
+            -- v20.31.0: word/CamelCase-boundary match. "orb" must not match
+            -- "FloorBlocker" (the old substring test flagged every blocker as
+            -- a quest orb). A hit is valid when it starts at a non-letter or
+            -- an uppercase letter in the original name, and ends at a
+            -- non-letter or before an uppercase letter.
+            local pos = 1
+            while true do
+                local p = nameLower:find(w, pos, true)
+                if not p then break end
+                local last = p + #w - 1
+                local before = p > 1 and nameLower:sub(p - 1, p - 1) or ""
+                local after = nameLower:sub(last + 1, last + 1)
+                local okStart = (before == "") or not before:match("%a")
+                local okEnd = (after == "") or not after:match("%a")
+                if not okStart and origName:sub(p, p):match("%u") then okStart = true end
+                if not okEnd and origName:sub(last + 1, last + 1):match("%u") then okEnd = true end
+                if okStart and okEnd then return w end
+                pos = p + 1
+            end
+        elseif nameLower:find(w, 1, true) then
+            return w
+        end
     end
     return nil
 end
@@ -4269,7 +4295,7 @@ function WorldScan.gather(opts)
                 local model = d:FindFirstAncestorOfClass("Model")
                 local plr = model and game:GetService("Players"):GetPlayerFromCharacter(model)
                 local nameL = d.Name:lower()
-                local m = _containsAny(nameL, QUESTY_NOUNS)
+                local m = _containsAny(nameL, QUESTY_NOUNS, d.Name)
                 local isRig = RIG_PART_NAMES[nameL]
                     or (model and model:FindFirstChildOfClass("Humanoid") ~= nil)
                 if plr or isRig then

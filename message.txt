@@ -230,6 +230,10 @@
                made Vault of the Traveler inherit DANCE (dance/emote/party)
                and rank road "Gravel" as a high-confidence vault lead. Token
                anchors use the same rule; asset GUID attributes are skipped.
+    v20.36.0: UI mission leads must share a badge token. "Daily Missions" and
+               "Complete the Hayate Idol's quests" were ranking as the #1 lead
+               for unrelated badges. Asset GUIDs in StringValue/IntValue are
+               skipped too.
 --]]
 
 local HttpService      = game:GetService("HttpService")
@@ -248,7 +252,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.35.0"
+local ANALYZER_VERSION = "v20.36.0"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -6124,7 +6128,9 @@ function WorldHintScanner.scan(opts)
                         for _, qk in ipairs(QUESTY_ATTR_KEYS) do
                             if nLow:find(qk, 1, true) then isQuestKey = true; break end
                         end
-                        if (shape or isQuestKey) and not statNoise then
+                        local isAssetGuid = vStr:match("^%x+%-%x+%-%x+%-%x+%-%x+$") ~= nil
+                            or (#vStr == 32 and vStr:match("^%x+$") ~= nil)
+                        if (shape or isQuestKey) and not statNoise and not isAssetGuid then
                             push({
                                 kind = "value-instance", class = cls,
                                 name = d.Name, value = vStr:sub(1, 120), shape = shape,
@@ -7873,8 +7879,19 @@ function QIE.coldInference(badgeId, scripts, badgeDesc, badgeName)
                                 or low:find("deliver the") or low:find("steal the")
                                 or low:find("find the") or low:find("reach the")
                                 or low:find("break out") or low:find("survive ")
-                            if low:find("mission") or low:find("objective")
-                               or (imperative and #txt >= 20) then
+                            -- v20.36.0: the phrase must share a distinctive badge
+                            -- token. Without this, any "Daily Missions" / "Complete
+                            -- the Hayate Idol's quests" panel ranked as the #1 lead
+                            -- for badges it has nothing to do with.
+                            local overlaps = false
+                            for tok in pairs(tokens) do
+                                if #tok >= 4 and _containsAny(low, { tok }, txt) then
+                                    overlaps = true
+                                    break
+                                end
+                            end
+                            if overlaps and (low:find("mission") or low:find("objective")
+                               or (imperative and #txt >= 20)) then
                                 seen[txt] = true
                                 table.insert(uiPhrases, txt)
                                 if #uiPhrases >= 8 then break end

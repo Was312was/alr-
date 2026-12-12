@@ -226,6 +226,10 @@
     v20.34.0: world-hint scan ignores user-generated content (pets, snowmen,
                lockers, dorm rooms) and identity attributes (Owner, NextDrop,
                …) — player names and drop timestamps were ranked as passcodes.
+    v20.35.0: class expansion matches whole words. "rave" inside "travelers"
+               made Vault of the Traveler inherit DANCE (dance/emote/party)
+               and rank road "Gravel" as a high-confidence vault lead. Token
+               anchors use the same rule; asset GUID attributes are skipped.
 --]]
 
 local HttpService      = game:GetService("HttpService")
@@ -244,7 +248,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.34.0"
+local ANALYZER_VERSION = "v20.35.0"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -6084,8 +6088,13 @@ function WorldHintScanner.scan(opts)
                                 or kLow:find("speed", 1, true) ~= nil
                                 or kLow == "arenaid"
                                 or kLow:find("reimportid", 1, true) ~= nil
+                            -- asset/instance GUIDs (ArchimedesID, VehicleId) are
+                            -- not passcodes
+                            local isAssetGuid = vStr:match("^%x+%-%x+%-%x+%-%x+%-%x+$") ~= nil
+                                or (#vStr == 32 and vStr:match("^%x+$") ~= nil)
                             if (isQuestKey or shape) and not IDENTITY_ATTR[kLow]
-                               and not NON_CODE_ATTRS[kLow] and not engineAttr then
+                               and not NON_CODE_ATTRS[kLow] and not engineAttr
+                               and not isAssetGuid then
                                 push({
                                     kind = "attribute", attr = tostring(k):sub(1, 40),
                                     value = vStr:sub(1, 120), shape = shape,
@@ -7669,12 +7678,20 @@ function QIE.coldInference(badgeId, scripts, badgeDesc, badgeName)
     -- so workspace parts and config keys can match it ("Bunboozled" → burger,
     -- cauldron, potion). Curated to avoid flooding on hidden/secret/key.
     do
-        local badgeText = ((badgeName or "") .. " " .. (badgeDesc or "")):lower()
+        local badgeOrig = (badgeName or "") .. " " .. (badgeDesc or "")
+        local badgeText = badgeOrig:lower()
         local added = 0
         for cls, list in pairs(TMR_CLASSES) do
             local matchedClass = false
             for _, w in ipairs(list) do
-                if badgeText:find(w, 1, true) then matchedClass = true; break end
+                -- v20.35.0: word-boundary match. "rave" is a substring of
+                -- "travelers", which made Vault of the Traveler inherit the
+                -- whole DANCE class (dance/emote/party/rave) and then match
+                -- "Gravel" across the map.
+                if _containsAny(badgeText, { w }, badgeOrig) then
+                    matchedClass = true
+                    break
+                end
             end
             if matchedClass then
                 for _, w in ipairs(BADGE_CLASS_EXPANSION[cls] or {}) do
@@ -7792,7 +7809,7 @@ function QIE.coldInference(badgeId, scripts, badgeDesc, badgeName)
                 if d:IsA("BasePart") then
                     local low = d.Name:lower()
                     for tok in pairs(anchorTokens) do
-                        if #tok >= 4 and low:find(tok, 1, true) then
+                        if #tok >= 4 and _containsAny(low, { tok }, d.Name) then
                             addAnchor(d:GetFullName(), d.Position, "token-part")
                             break
                         end

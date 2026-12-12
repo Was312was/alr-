@@ -247,6 +247,10 @@
                one CLOSET model filled the portal list with 30 copies.
     v20.38.1: avatar-editor hex/colour pickers are no longer reported as
                code-entry boxes.
+    v20.39.0: puzzle sequences reject identifier members and 10+ digit ids
+               (a phone number in ResAnimation was listed as "the answer
+               order"), and overhead nametag GUIs are skipped even if the
+               character-model filter misses them.
 --]]
 
 local HttpService      = game:GetService("HttpService")
@@ -265,7 +269,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.38.1"
+local ANALYZER_VERSION = "v20.39.0"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -6057,11 +6061,24 @@ function WorldHintScanner.scan(opts)
 
                 -- (A) SurfaceGui / BillboardGui text
                 if d:IsA("SurfaceGui") or d:IsA("BillboardGui") then
-                    local parentPath
-                    pcall(function() parentPath = d.Parent and d.Parent:GetFullName() end)
-                    local acc = {}
-                    _gatherGuiText(d, acc, parentPath)
-                    for _, h in ipairs(acc) do push(h) end
+                    -- v20.39.0: skip GUIs attached to a player character (overhead
+                    -- nametag titles were surfacing as "codes" even when the
+                    -- descendant filter missed the model).
+                    local onChar, anc = false, d.Parent
+                    while anc and anc ~= workspace do
+                        local okc, plr = pcall(function()
+                            return Players:GetPlayerFromCharacter(anc)
+                        end)
+                        if okc and plr then onChar = true; break end
+                        anc = anc.Parent
+                    end
+                    if not onChar then
+                        local parentPath
+                        pcall(function() parentPath = d.Parent and d.Parent:GetFullName() end)
+                        local acc = {}
+                        _gatherGuiText(d, acc, parentPath)
+                        for _, h in ipairs(acc) do push(h) end
+                    end
                 end
 
                 -- (B) Decal / Texture — asset IDs + the editor-set Name
@@ -13689,11 +13706,16 @@ local function buildGui()
                         -- extract string-list contents
                         local items = {}
                         for item in inner:gmatch('"([^"]+)"') do
-                            if #item < 60 then table.insert(items, item) end
+                            -- v20.39.0: identifiers like player_answer_phone are
+                            -- not sequence members
+                            if #item < 60 and not item:find("[_=]") then
+                                table.insert(items, item)
+                            end
                         end
-                        -- also try numeric sequences
+                        -- numeric pieces only: 4-digit codes / order indices, not
+                        -- 10+ digit asset ids or phone numbers
                         for num in inner:gmatch("(%-?%d+)%s*,") do
-                            if #items < 20 then table.insert(items, num) end
+                            if #num <= 6 and #items < 20 then table.insert(items, num) end
                         end
                         if #items >= 2 and #items <= 30 then
                             table.insert(hits, {

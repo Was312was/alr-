@@ -185,6 +185,10 @@
                (age / awards / enabled / icon recency / creation batches),
                never by hardcoded event names. Ranked rows land in the badge
                list, so a row click feeds the normal Deep Analyze flow.
+    v20.28.1: hunter — icon recency uses the universe's 90th-percentile icon
+               asset instead of a % of max (no more +25 on every badge), hidden
+               IDs from scripts are filtered to this universe, and a warning
+               explains that the public list omits disabled badges.
 --]]
 
 local HttpService      = game:GetService("HttpService")
@@ -203,7 +207,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.28.0"
+local ANALYZER_VERSION = "v20.28.1"
 
 -- v20.27.4: LITE_MODE skips the two native-risk passes (script decompile and
 -- GC scanning). Auto-enabled on very large maps; override with _G.BA_LITE=false.
@@ -9354,17 +9358,23 @@ function EventBadgeHunter.scan(opts)
     report.totalBadges = #all
 
     -- 2) icon recency threshold (self-calibrating from this universe)
-    local maxIcon, minIcon = 0, math.huge
+    -- Asset IDs are monotonic, so the newest icons sit at the top of the range.
+    -- Use the 90th percentile (needs a real spread) instead of a flat % of max:
+    -- large games upload icon clusters that would otherwise mark everything.
+    local icons = {}
     for _, b in ipairs(all) do
         local ic = tonumber(b.iconImageId) or 0
-        if ic > maxIcon then maxIcon = ic end
-        if ic > 0 and ic < minIcon then minIcon = ic end
+        if ic > 0 then icons[#icons + 1] = ic end
     end
-    if minIcon == math.huge then minIcon = 0 end
-    -- only trust the recency signal when the universe has a real icon spread
+    table.sort(icons)
     local threshold = 0
-    if maxIcon > 0 and (maxIcon - minIcon) > 1000 then
-        threshold = math.floor(maxIcon * 0.97)
+    if #icons >= 10 then
+        local idx = math.floor(#icons * 0.9)
+        if idx < 1 then idx = 1 end
+        local p90 = icons[idx] or 0
+        if p90 > 0 and (icons[#icons] - icons[1]) > 1000 then
+            threshold = p90
+        end
     end
     if threshold > EventBadgeHunter.ICON_THRESHOLD then
         EventBadgeHunter.ICON_THRESHOLD = threshold
@@ -9402,11 +9412,17 @@ function EventBadgeHunter.scan(opts)
                         task.wait(0.1)
                     end
                     if meta and meta.id then
-                        meta.hidden = true
-                        hiddenSet[meta.id] = true
-                        seen[meta.id] = true
-                        all[#all + 1] = meta
-                        report.hiddenCount = report.hiddenCount + 1
+                        -- a literal ID from a script can belong to another game
+                        -- (crossover hooks); only keep this universe's badges
+                        local au = meta.awardingUniverse
+                        local sameUni = (type(au) ~= "table") or (tonumber(au.id) == universe)
+                        if sameUni then
+                            meta.hidden = true
+                            hiddenSet[meta.id] = true
+                            seen[meta.id] = true
+                            all[#all + 1] = meta
+                            report.hiddenCount = report.hiddenCount + 1
+                        end
                     end
                 end
             end
@@ -9415,6 +9431,11 @@ function EventBadgeHunter.scan(opts)
         end
     else
         report.warnings[#report.warnings + 1] = "no scripts available for hidden mining"
+    end
+    if report.hiddenCount == 0 then
+        report.warnings[#report.warnings + 1] =
+            "the public badge list omits disabled badges; 0 hidden surfaced " ..
+            "(staged badges may only live in server scripts)"
     end
 
     -- 4) normalize + score (structural only)

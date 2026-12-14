@@ -255,6 +255,11 @@
                auto-discover. IDs that belong to a test/foreign universe are
                kept and fetched directly by ID, so the live-game hunter no
                longer misses them; they score with a "pre-seeded leak" signal.
+    v20.40.1: Rivals crash fix. PassiveWatcher.scanServerIntent was the only
+               native-risk pass still calling raw decompile() on ~124 modules
+               even in LITE mode; it now skips in LITE and uses safeSource.
+               LITE also auto-enables when the script sample >= 3000; the
+               phase breadcrumb write is throttled.
 --]]
 
 local HttpService      = game:GetService("HttpService")
@@ -273,7 +278,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.40.0"
+local ANALYZER_VERSION = "v20.40.1"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -372,10 +377,18 @@ end
 -- v20.27.4: crash breadcrumb. A native client crash leaves the last phase on
 -- disk at BadgeAnalyzer/reports/last_phase.txt.
 local _lastPhaseWrote = nil
+local _lastPhaseAt = 0
 function _phaseTrace(msg)
     msg = tostring(msg or "?")
     if msg == _lastPhaseWrote then return end
+    -- v20.40.1: progress labels like "phase 2/7: literal [123/600]" are unique
+    -- per step; writing the file on every one was a disk storm. Phase changes
+    -- always write, numeric progress is throttled to 0.75s.
+    local now = os.clock()
+    local isProgress = msg:find("%[%d+/%d+%]") ~= nil or msg:find("%[%d+%]") ~= nil
+    if isProgress and (now - _lastPhaseAt) < 0.75 then return end
     _lastPhaseWrote = msg
+    _lastPhaseAt = now
     pcall(function()
         local dir = "BadgeAnalyzer/reports"
         if not isfolder(dir) then makefolder(dir) end
@@ -1004,6 +1017,8 @@ function autoScaleCaps()
     AUTOSCALE_CACHE.at = os.clock()
     AUTOSCALE_CACHE.tier = tier
     AUTOSCALE_CACHE.mult = mult
+    AUTOSCALE_CACHE.scripts = scCount
+    AUTOSCALE_CACHE.ws = wsCount
     return tier, mult
 end
 
@@ -1292,6 +1307,10 @@ local _SERVER_INTENT_LOWER = {}
 for _, p in ipairs(SERVER_INTENT_PATTERNS) do _SERVER_INTENT_LOWER[p] = p:lower() end
 
 function PassiveWatcher.scanServerIntent()
+    -- v20.40.1: this used to call raw decompile() on ~124 modules even in LITE
+    -- mode — the one native-risk pass not gated. In LITE it is skipped; in
+    -- full mode it now goes through safeSource (bytecode cap + cache).
+    if LITE_MODE then return {} end
     local cacheKey = tostring(PlaceId)
     local cached = _serverIntentCache[cacheKey]
     if cached and (os.clock() - cached.t) < 300 then return cached.hits end
@@ -1329,13 +1348,7 @@ function PassiveWatcher.scanServerIntent()
                         or fp:find("chatservice", 1, true)
                     if not engineModule and (d:IsA("ModuleScript") or d:IsA("LocalScript")) then
                         used = used + 1
-                        local src
-                        local ok1, r1 = pcall(function() return decompile(d) end)
-                        if ok1 and r1 and #r1 > 2 then src = r1 end
-                        if not src then
-                            local ok2, r2 = pcall(function() return getscriptbytecode(d) end)
-                            if ok2 and r2 then src = r2 end
-                        end
+                        local src = safeSource(d)
                         if src and #src > 0 and #src <= _SERVER_INTENT_MAX_SRC then
                             local low = src:lower()
                             for _, pat in ipairs(SERVER_INTENT_PATTERNS) do
@@ -19880,7 +19893,10 @@ local function buildGui()
         setProgress(0.02, "auto-scaling caps · probing game size...")
         autoScaleCaps()
         -- v20.27.4: auto-lite on very large maps unless explicitly overridden
-        if _G.BA_LITE == nil and #workspaceDescendants() > 35000 then
+        -- v20.40.1: also auto-lite on script-heavy games (Rivals: thousands of
+        -- modules; decompile is the native-risk path there even if ws < 35k)
+        if _G.BA_LITE == nil and (#workspaceDescendants() > 35000
+           or (AUTOSCALE_CACHE.scripts or 0) >= 3000) then
             LITE_MODE = true
         end
         setProgress(0.03, LITE_MODE and "LITE MODE (large map): decompile/GC skipped"

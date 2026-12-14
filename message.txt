@@ -251,6 +251,10 @@
                (a phone number in ResAnimation was listed as "the answer
                order"), and overhead nametag GUIs are skipped even if the
                character-model filter misses them.
+    v20.40.0: _G.BA_EXTRA_BADGE_IDS pre-seeds known/leaked badge ids before
+               auto-discover. IDs that belong to a test/foreign universe are
+               kept and fetched directly by ID, so the live-game hunter no
+               longer misses them; they score with a "pre-seeded leak" signal.
 --]]
 
 local HttpService      = game:GetService("HttpService")
@@ -269,7 +273,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.39.0"
+local ANALYZER_VERSION = "v20.40.0"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -9628,6 +9632,7 @@ function EventBadgeHunter.scan(opts)
         universeName = tostring(game.Name or "?"),
         totalBadges = 0, hiddenCount = 0,
         rolimonsCount = tonumber(opts.rolimonsAdded) or 0,
+        extraCount = 0,
         candidates = {}, batches = {}, warnings = {},
     }
     local universe = UniverseId or game.GameId
@@ -9671,6 +9676,38 @@ function EventBadgeHunter.scan(opts)
     until not cursor or pages >= 30 or #all >= EventBadgeHunter.MAX_BADGES
     report.totalBadges = #all
     if opts.onProgress then pcall(opts.onProgress, "public list", #all) end
+
+    -- v20.40.0: pre-seeded leak ids. These may belong to a test/foreign
+    -- universe (the whole point), so they bypass the universe filter and are
+    -- scored with an "extra" marker.
+    local extraIds = {}
+    local rawExtra = opts.extraIds
+    if type(rawExtra) == "table" then
+        for _, v in ipairs(rawExtra) do
+            local n = tonumber(v)
+            if n then extraIds[#extraIds + 1] = n end
+        end
+    elseif type(rawExtra) == "string" then
+        for s in rawExtra:gmatch("%d+") do
+            local n = tonumber(s)
+            if n then extraIds[#extraIds + 1] = n end
+        end
+    end
+    local extraCount = 0
+    for i = 1, math.min(#extraIds, 60) do
+        local id = extraIds[i]
+        if not seen[id] then
+            local meta = _ehGet("https://badges.roblox.com/v1/badges/" .. tostring(id), report)
+            if meta and meta.id then
+                meta.extra = true
+                seen[meta.id] = true
+                all[#all + 1] = meta
+                extraCount = extraCount + 1
+            end
+            task.wait(0.1)
+        end
+    end
+    report.extraCount = extraCount
 
     -- 2) icon recency threshold (self-calibrating from this universe)
     -- Asset IDs are monotonic, so the newest icons sit at the top of the range.
@@ -9824,6 +9861,7 @@ function EventBadgeHunter.scan(opts)
             awardCount = _ehAwards(b),
             enabled = b.enabled == true,
             hidden = b.hidden == true or hiddenSet[b.id] == true,
+            extra = b.extra == true,
             created = b.created, updated = b.updated,
             createdDaysAgo = _ehDays(b.created),
             updatedDaysAgo = _ehDays(b.updated),
@@ -9864,6 +9902,7 @@ function EventBadgeHunter.scan(opts)
             or text:find("jan 2026", 1, true) or text:find("jan 2027", 1, true)
         if dateHit then s = s + 15; sig("event-date-in-desc") end
         if c.hidden then s = s + 10; sig("hidden/script-mined") end
+        if c.extra then s = s + 10; sig("pre-seeded leak") end
         if updated and updated > 365 and c.awardCount == 0 then
             s = s - 30; sig("shelved")
         end
@@ -9951,9 +9990,10 @@ function EventBadgeHunter.formatReport(report, opts)
     push("║  🎯 EVENT BADGE HUNTER                        ║")
     push("╚══════════════════════════════════════════════╝")
     push(string.format("  universe: %s (%d)", tostring(report.universeName or "?"), report.universeId or 0))
-    push(string.format("  scanned %d badges · %d hidden (%d via rolimons) · %d batch(es)",
+    push(string.format("  scanned %d badges · %d hidden (%d via rolimons) · %d leak · %d batch(es)",
         report.totalBadges or 0, report.hiddenCount or 0,
-        report.rolimonsCount or 0, #(report.batches or {})))
+        report.rolimonsCount or 0, report.extraCount or 0,
+        #(report.batches or {})))
 
     local function section(name, cls, limit)
         local items = {}
@@ -12261,6 +12301,41 @@ local function buildGui()
     end
     search:GetPropertyChangedSignal("Text"):Connect(refresh)
 
+    -- v20.40.0: pre-seed leaked/known badge ids before auto-discover.
+    -- _G.BA_EXTRA_BADGE_IDS = { 2669029273639709, ... }  or  "id1,id2"
+    -- IDs may belong to another (test) universe; they are kept as FOREIGN so
+    -- the per-badge Deep Analyze can still fetch their metadata directly.
+    do
+        local raw = _G.BA_EXTRA_BADGE_IDS
+        local ids = {}
+        if type(raw) == "table" then
+            for _, v in ipairs(raw) do
+                local n = tonumber(v)
+                if n and n > 0 then ids[#ids + 1] = n end
+            end
+        elseif type(raw) == "string" then
+            for s in raw:gmatch("%d+") do
+                local n = tonumber(s)
+                if n and n > 0 then ids[#ids + 1] = n end
+            end
+        end
+        if #ids > 0 then
+            local added = 0
+            for i = 1, math.min(#ids, 60) do
+                local id = ids[i]
+                local b = fetchBadgeInfo(id)
+                if not b then b = stubBadge(id) end
+                if addBadgeToList(b) then added = added + 1 end
+                if i % 5 == 0 then task.wait() end
+            end
+            if added > 0 then
+                pcall(refresh)
+                pcall(function() print(("[BA] pre-seeded %d badge id(s) from _G.BA_EXTRA_BADGE_IDS"):format(added)) end)
+                detailText.Text = ("pre-seeded %d extra badge id(s). they are in the list — select one and DEEP ANALYZE.\nsource: _G.BA_EXTRA_BADGE_IDS"):format(added)
+            end
+        end
+    end
+
     addBtn.MouseButton1Click:Connect(function()
         local id = tonumber(hiddenInput.Text)
         if not id then detailText.Text = "paste a numeric badge id first."; return end
@@ -12421,6 +12496,7 @@ local function buildGui()
                     scriptIds = scriptIds,
                     skipRolimons = true,   -- already read at the top of this pass
                     rolimonsAdded = roliAdded,
+                    extraIds = _G.BA_EXTRA_BADGE_IDS,
                     onProgress = function(stage, n)
                         detailText.Text = ("DEEP DISCOVER: hunting — %s (%d)"):format(stage, n)
                     end,

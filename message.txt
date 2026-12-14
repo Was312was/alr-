@@ -260,6 +260,13 @@
                even in LITE mode; it now skips in LITE and uses safeSource.
                LITE also auto-enables when the script sample >= 3000; the
                phase breadcrumb write is throttled.
+    v20.40.2: Rivals crash #2. LITE did not trigger (ws < 35k and the
+               autoScaleCaps script sample ignores Workspace/PlayerScripts), so
+               "phase 2/7: literal [i/1340]" called decompile and died. LITE
+               now enables when the actually collected script list >= 800, and
+               a crash latch in last_phase.txt forces LITE on the next run for
+               any place whose previous run ended mid-phase. Discover passes
+               are traced too.
 --]]
 
 local HttpService      = game:GetService("HttpService")
@@ -278,7 +285,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.40.1"
+local ANALYZER_VERSION = "v20.40.2"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -393,8 +400,26 @@ function _phaseTrace(msg)
         local dir = "BadgeAnalyzer/reports"
         if not isfolder(dir) then makefolder(dir) end
         writefile(dir .. "/last_phase.txt",
-            msg .. "  @ " .. os.date("%H:%M:%S") .. "  " .. ANALYZER_VERSION)
+            msg .. "  @ " .. os.date("%H:%M:%S") .. "  place=" .. tostring(PlaceId)
+            .. "  " .. ANALYZER_VERSION)
     end)
+end
+
+-- v20.40.2: crash latch. If the previous run in THIS place left a non-terminal
+-- phase (native crash prevents "done" from being written), the next run starts
+-- in LITE mode automatically.
+function _prevCrashPhase()
+    local ok, txt = pcall(function() return readfile("BadgeAnalyzer/reports/last_phase.txt") end)
+    if not ok or type(txt) ~= "string" or txt == "" then return nil end
+    local pid = tonumber(txt:match("place=(%d+)"))
+    if pid and pid ~= PlaceId then return nil end
+    if txt:find("^done") or txt:find("^cancelled") or txt:find("^error") then return nil end
+    if txt:find("phase ", 1, true) or txt:find("formatting", 1, true)
+       or txt:find("deep analyzing", 1, true) or txt:find("synthesis:", 1, true)
+       or txt:find("DEEP DISCOVER", 1, true) then
+        return (txt:match("^(.-)%s%s@") or txt):sub(1, 60)
+    end
+    return nil
 end
 
 -- v20.18.2: one workspace snapshot per analysis. DTI/World Zero have enough
@@ -12424,6 +12449,9 @@ local function buildGui()
     discoverBtn.MouseButton1Click:Connect(function()
         detailText.Text = "DEEP DISCOVER: reading Rolimon's badge index..."
         task.spawn(function()
+            -- v20.40.2: crash latch + script-count LITE (Rivals: 1340 scripts)
+            if _G.BA_LITE == nil and _prevCrashPhase() then LITE_MODE = true end
+            _phaseTrace("DEEP DISCOVER: start")
             -- v20.33.0: Rolimon's first. It already indexes disabled/hidden
             -- badges, so the list fills immediately; script/instance/module ids
             -- are resolved afterwards and merged in.
@@ -12462,8 +12490,11 @@ local function buildGui()
             cachedScripts = cachedScripts or collectScripts(function(n)
                 detailText.Text = ("collecting scripts [%d]"):format(n)
             end, function() return false end)
+            if _G.BA_LITE == nil and #cachedScripts >= 800 then LITE_MODE = true end
+            _phaseTrace(("DEEP DISCOVER: scripts %d"):format(#cachedScripts))
 
             detailText.Text = ("DEEP DISCOVER: scanning %d scripts..."):format(#cachedScripts)
+            _phaseTrace("DEEP DISCOVER: script scan")
             local scriptIds, scriptSrc = discoverFromScripts(cachedScripts, function(i, total)
                 detailText.Text = ("DEEP DISCOVER: scripts [%d/%d]"):format(i, total)
             end, function() return false end)
@@ -12562,6 +12593,7 @@ local function buildGui()
                     :format(huntStaged, huntHidden, huntAdded),
             }
             detailText.Text = table.concat(out, "\n")
+            _phaseTrace("done")
         end)
     end)
 
@@ -19879,6 +19911,11 @@ local function buildGui()
         analyzeBtn.Visible = false
 
         local function finish(text)
+            if text == "cancelled." then
+                _phaseTrace("cancelled")
+            elseif type(text) == "string" and #text > 200 then
+                _phaseTrace("done")
+            end
             detailText.Text = text or detailText.Text
             analysisRunning = false
             cancelFlag = false
@@ -19895,17 +19932,30 @@ local function buildGui()
         -- v20.27.4: auto-lite on very large maps unless explicitly overridden
         -- v20.40.1: also auto-lite on script-heavy games (Rivals: thousands of
         -- modules; decompile is the native-risk path there even if ws < 35k)
+        -- v20.40.2: crash latch — if the last run in this place died mid-phase,
+        -- go straight to LITE this time.
+        local prevCrash = _prevCrashPhase()
+        if _G.BA_LITE == nil and prevCrash then
+            LITE_MODE = true
+        end
         if _G.BA_LITE == nil and (#workspaceDescendants() > 35000
            or (AUTOSCALE_CACHE.scripts or 0) >= 3000) then
             LITE_MODE = true
         end
-        setProgress(0.03, LITE_MODE and "LITE MODE (large map): decompile/GC skipped"
+        setProgress(0.03, LITE_MODE and ("LITE MODE: decompile/GC skipped"
+            .. (prevCrash and (" · prev crash: " .. tostring(prevCrash)) or ""))
             or "phase 1/7: scanning scripts...")
 
         if not cachedScripts then
             cachedScripts = collectScripts(function(n)
                 setProgress(0.05, ("phase 1/7: scripts [%d]"):format(n))
             end, cancelled)
+        end
+        -- v20.40.2: script-count LITE based on the real collected list. Rivals
+        -- collects 1340 scripts (ws < 35k, autoScaleCaps sample < 3000) and then
+        -- crashed in "phase 2/7: literal [i/1340]" inside safeSource/decompile.
+        if _G.BA_LITE == nil and #cachedScripts >= 800 then
+            LITE_MODE = true
         end
         if cancelled() then finish("cancelled."); setProgress(0); return end
         local nScripts = #cachedScripts
@@ -22795,6 +22845,7 @@ local function buildGui()
         task.spawn(function()
             local ok, err = xpcall(function() runAnalysis(badge) end, debug.traceback)
             if not ok then
+                _phaseTrace("error")
                 local partial = table.concat(crashOut or {}, "\n")
                 local crashPath = string.format("BadgeAnalyzer/reports/crash_%d_%d.txt",
                     badge.id or 0, os.time())
@@ -23790,7 +23841,12 @@ local function buildGui()
                 end
 
                 -- 1) literal ids in scripts / instances / module returns
+                -- v20.40.2: same LITE gates as the Deep Discover button; the
+                -- on-load discover was still decompiling 1340 Rivals scripts.
+                if _G.BA_LITE == nil and _prevCrashPhase() then LITE_MODE = true end
                 cachedScripts = cachedScripts or collectScripts(function() end, function() return false end)
+                if _G.BA_LITE == nil and #cachedScripts >= 800 then LITE_MODE = true end
+                _phaseTrace(("auto-discover: scripts %d"):format(#cachedScripts))
                 local scriptIds = discoverFromScripts(cachedScripts, function() end, function() return false end)
                 local instIds   = discoverFromInstances(function() end, function() return false end)
                 local modules = {}
@@ -23836,8 +23892,10 @@ local function buildGui()
                     "  🌐 foreign = awards from a different universe (crossover)\n" ..
                     "opt-out: _G.DISABLE_AUTO_DISCOVER = true",
                     pubCount, hiddenAdded, foreign, #allBadges)
+                _phaseTrace("done")
             end)
             if not ok then
+                _phaseTrace("error")
                 detailText.Text = string.format(
                     "loaded %d public badges · auto-discover errored: %s\nmanual: hit DEEP AUTO-DISCOVER button",
                     pubCount, tostring(err):sub(1, 100))

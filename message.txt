@@ -299,6 +299,13 @@
                confidence labels, read-only. Scanner 2 / DescendantAdded hook
                intentionally deferred until Scanner 1 is validated in-game.
                Standalone module: HiddenContentPredictor.luau.
+    v20.41.1: test-place scan fixes. HCP skips Roblox default PlayerModule /
+               RbxCharacterSounds core scripts (they flooded Scanner 1 with
+               154 vanilla STRONG hits). QIE skips speculative leads + solution
+               file when no badge-scoped signal exists at all (Hm,,1). Fresh
+               (<30d) enabled 0-award badges are no longer classified ZOMBIE
+               "content stripped". Walkthrough pedestal step no longer emits a
+               fire-remote snippet.
 --]]
 
 local HttpService      = game:GetService("HttpService")
@@ -317,7 +324,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.41.0"
+local ANALYZER_VERSION = "v20.41.1"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -9460,7 +9467,17 @@ end
 local function classifyBadge(b, scanCtx)
     if not b.enabled then return "hidden", "disabled on site" end
     if b.awardedCount == 0 then
-        if scanCtx and (scanCtx.candidateCount or 0) == 0
+        -- v20.41.1: a freshly created enabled 0-award badge (e.g. test badge
+        -- made minutes ago) is not "content stripped". Only call zombie when
+        -- the badge is at least 30 days old and has no candidates/remotes.
+        local fresh = false
+        local createdISO = tostring(b.created or b.updated or "")
+        local y, m, d = createdISO:match("^(%d%d%d%d)-(%d%d)-(%d%d)")
+        if y then
+            local createdEpoch = os.time({ year = tonumber(y), month = tonumber(m), day = tonumber(d), hour = 0 })
+            if (os.time() - createdEpoch) < (30 * 86400) then fresh = true end
+        end
+        if not fresh and scanCtx and (scanCtx.candidateCount or 0) == 0
            and (scanCtx.remoteHits or 0) == 0 then
             return "zombie", "enabled but content stripped"
         end
@@ -10009,9 +10026,17 @@ do
                 if not seen[d] and d:IsA("LuaSourceContainer") then
                     local isLocal = d:IsA("LocalScript")
                     local isModule = d:IsA("ModuleScript")
-                    if isLocal or (wantModules and isModule) then
+                    local fullLower = (d:GetFullName() or ""):lower()
+                    -- v20.41.1: skip Roblox's default core player scripts
+                    -- (PlayerModule camera/control/common utils, RbxCharacterSounds)
+                    -- which flooded Scanner 1 with 150+ vanilla WaitForChild hits.
+                    local coreNoise = fullLower:find("starterplayer.playermodule", 1, true) ~= nil
+                        or fullLower:find(".playermodule.", 1, true) ~= nil
+                        or fullLower:find("rbxcharactersounds", 1, true) ~= nil
+                        or fullLower:find("playerscripts.chatscript", 1, true) ~= nil
+                    if (isLocal or (wantModules and isModule)) and not coreNoise then
                         seen[d] = true
-                        local name = (d:GetFullName() or ""):lower()
+                        local name = fullLower
                         local priority = 0
                         if name:find("quest", 1, true) or name:find("event", 1, true)
                            or name:find("hidden", 1, true) or name:find("secret", 1, true)
@@ -22405,7 +22430,7 @@ local function buildGui()
             end)
             if pedestalClaim then
                 wstep(string.format("walk to pedestal %s", pedestalPath or "?"))
-                wstep(string.format("fire remote: %s:InvokeServer() (no args)", pedestalClaim))
+                wstep(string.format("interact with its prompt/claim by hand (observed remote: %s)", pedestalClaim))
                 -- v20.11.5 HOLE FILL: only mention SetHeldItem if it actually exists
                 local hasSetHeld = false
                 pcall(function()
@@ -22482,7 +22507,7 @@ local function buildGui()
                 elseif bestScore < 2 then
                     wstep(string.format("try remote: %s (weak match — only 1 token, verify via Net Correlator).", tostring(remoteLabel)))
                 else
-                    wstep(string.format("fire remote: %s (see RAW DATA for args).", tostring(remoteLabel)))
+                    wstep(string.format("use the normal in-game interaction tied to %s (observation only; no remote firing).", tostring(remoteLabel)))
                 end
             end
             -- v19.1: if we have 2+ remotes to fire, warn about rate-limiting
@@ -23034,6 +23059,19 @@ local function buildGui()
                     if #list > 0 then LAST_COORD_ANCHORS = list end
                 end
                 setProgress(1, "formatting report...")
+            end
+
+            -- v20.41.1: zero-signal badges (empty/generic metadata, no static site,
+            -- no UI phrases, no tokens) — skip speculative QIE + solution file.
+            if cold._tokenSource == "no-signal"
+               and #(cold.staticSites or {}) == 0
+               and #(cold.uiPhrases or {}) == 0
+               and not next(cold._tokens or {}) then
+                push("")
+                push("   ⚠ No badge-scoped relevance signal (empty/generic name+desc, no client-side award site).")
+                push("   Speculative leads and solution file skipped — inspect the interaction surfaces above instead.")
+                push("")
+                return
             end
 
             -- ╔════ SOLUTION (printed first — the answer to "how do I earn this?") ════╗

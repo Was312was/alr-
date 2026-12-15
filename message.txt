@@ -311,6 +311,14 @@
                so queries like "Key"/"parent" stop returning vanilla KeyCode /
                KeyframeReached / parentUIFrame matches. Reports how many core
                scripts were skipped when no game hit exists.
+    v20.41.3: GC/world-hint noise. _isCodeLike base64 branch now requires a
+               digit (long identifiers like workspaceDescendants/GetAttribute/
+               InvokeServer no longer listed as code-shaped constants). DeepGC
+               attrNames skips analyzer-internal identifiers/generic words
+               (_pwUiLooksQuestish, scanBadgeGraph, questFlags, isKeypad,
+               keyboardKey, badgeId, badge/quest/secret/reward/unlock).
+               WorldHintScanner ignores ESP overlays (__gr_coord_esp,
+               _ESP_ACTIVE) so ESP labels aren't reported as world-text signs.
 --]]
 
 local HttpService      = game:GetService("HttpService")
@@ -329,7 +337,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.41.2"
+local ANALYZER_VERSION = "v20.41.3"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -5326,8 +5334,11 @@ function _isCodeLike(s)
     if s:match("^[A-Z0-9_%-%.]+$") and s:find("%d") then return true end
     -- long digit-only numeric code
     if s:match("^%d%d%d%d%d+$") then return true end
-    -- base64-ish
-    if #s >= 12 and #s % 4 == 0 and s:match("^[A-Za-z0-9+/]+=*$") then return true end
+    -- base64-ish (v20.41.3: must contain a digit — pure identifier-looking
+    -- base64 matches like workspaceDescendants/InvokeServer/GetAttribute are
+    -- just Lua strings/functions, not passcodes)
+    if #s >= 12 and #s % 4 == 0 and s:match("^[A-Za-z0-9+/]+=*$")
+       and s:find("%d") then return true end
     -- alphanumeric mix of exact passphrase length, no spaces, no quotes
     if #s >= 6 and #s <= 32 and s:match("^[%w_]+$") and s:find("%d") and s:find("%a") then
         return true
@@ -5341,6 +5352,14 @@ function DeepGC.scanConstants(opts)
     local findings = { codes = {}, attrNames = {}, remoteNames = {}, pathHints = {} }
     if LITE_MODE then return findings end
     local seenCode, seenAttr, seenRem, seenPath = {}, {}, {}, {}
+    -- v20.41.3: analyzer's own identifiers and generic words live in the same
+    -- Lua state; don't report them as game attribute names.
+    local SELF_GC_NOISE = {
+        secret = true, quest = true, reward = true, unlock = true, badge = true,
+        badgeid = true, badge_id = true, iskeypad = true, keyboardkey = true,
+        questflags = true, scanbadgegraph = true, _pwuilooksquestish = true,
+        _pwulooksquestish = true,
+    }
     local gcOk, gc = pcall(getgc, false)
     if not gcOk or type(gc) ~= "table" then return findings end
     local scanned = 0
@@ -5362,6 +5381,7 @@ function DeepGC.scanConstants(opts)
                         end
                         -- attribute-like names
                         if c:match("^[%a_][%w_]*$") and #c >= 4 and #c <= 40
+                           and c:sub(1, 1) ~= "_" and not SELF_GC_NOISE[lc]
                            and not seenAttr[c] then
                             if lc:find("secret") or lc:find("quest") or lc:find("hidden")
                                or lc:find("badge") or lc:find("unlock") or lc:find("key")
@@ -6134,6 +6154,10 @@ function _isWorldTextNoise(txt, where)
     if #t < 1 or #t > WORLD_TEXT_MAX_LEN then return true end
     local w = tostring(where or ""):lower()
     if _isUiNoisePath(w) then return true end
+    -- v20.41.3: analyzer/ESP overlay labels ("TriggerPart" in __gr_coord_esp)
+    -- are UI annotations, not rendered map signs.
+    if w:find("__gr_coord_esp", 1, true) or w:find("_esp_active", 1, true)
+       or w:find("coords_esp", 1, true) then return true end
     if w:find("nametag", 1, true) or w:find("name tag", 1, true)
        or w:find("overhead", 1, true) or w:find("healthbar", 1, true)
        or w:find("statusbar", 1, true) then return true end
@@ -6155,7 +6179,11 @@ function _isWorldTextNoise(txt, where)
 end
 
 function _gatherGuiText(gui, acc, parentPath)
-    if _isUiNoisePath(gui:GetFullName()) then return end
+    local gfn = gui:GetFullName()
+    if _isUiNoisePath(gfn) then return end
+    local gfl = gfn:lower()
+    if gfl:find("__gr_coord_esp", 1, true) or gfl:find("_esp_active", 1, true)
+       or gfl:find("coords_esp", 1, true) then return end
     local ok_descs, descs = true, safeDescendants(gui, 1500, 0.4)
     if not ok_descs then return end
     for _, d in ipairs(descs) do

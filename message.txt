@@ -319,6 +319,11 @@
                keyboardKey, badgeId, badge/quest/secret/reward/unlock).
                WorldHintScanner ignores ESP overlays (__gr_coord_esp,
                _ESP_ACTIVE) so ESP labels aren't reported as world-text signs.
+    v20.41.4: HCP now includes LocalScripts/ModuleScripts inside Tools that
+               live in Workspace / Backpack / Character (e.g. a Tool named
+               OldShovel placed in Workspace), not just StarterPack/PlayerScripts.
+               Previously a test place with its only client script inside
+               Workspace.Corner.OldShovel reported "client scripts: 0".
 --]]
 
 local HttpService      = game:GetService("HttpService")
@@ -337,7 +342,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.41.3"
+local ANALYZER_VERSION = "v20.41.4"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -10051,7 +10056,7 @@ do
 
     local function hcpCollectClientScripts()
         local list, seen = {}, {}
-        local function addFrom(root, wantModules, weight)
+        local function addFrom(root, wantModules, weight, onlyInsideTool)
             if not root then return end
             local desc = hcpSafeDescendants(root, 8000, 2)
             for _, d in ipairs(desc) do
@@ -10067,7 +10072,11 @@ do
                         or fullLower:find(".playermodule.", 1, true) ~= nil
                         or fullLower:find("rbxcharactersounds", 1, true) ~= nil
                         or fullLower:find("playerscripts.chatscript", 1, true) ~= nil
-                    if (isLocal or (wantModules and isModule)) and not coreNoise then
+                    local toolOk = true
+                    if onlyInsideTool then
+                        toolOk = d:FindFirstAncestorOfClass("Tool") ~= nil
+                    end
+                    if (isLocal or (wantModules and isModule)) and not coreNoise and toolOk then
                         seen[d] = true
                         local name = fullLower
                         local priority = 0
@@ -10091,6 +10100,15 @@ do
         addFrom(starterPlayer, true, 2)
         addFrom(game:GetService("StarterGui"), false, 3)
         addFrom(game:GetService("StarterPack"), true, 4)
+        -- v20.41.4: Tools placed in Workspace (e.g. Workspace.Corner.OldShovel)
+        -- and equipped/backpack tools carry their own LocalScripts; include them.
+        addFrom(workspace, true, 2, true)
+        if HCP_LocalPlayer then
+            addFrom(HCP_LocalPlayer:FindFirstChild("Backpack"), true, 1, true)
+            if HCP_LocalPlayer.Character then
+                addFrom(HCP_LocalPlayer.Character, true, 1, true)
+            end
+        end
         addFrom(game:GetService("ReplicatedStorage"), true, 5)
 
         table.sort(list, function(a, b)

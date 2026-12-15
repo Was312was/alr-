@@ -306,6 +306,11 @@
                (<30d) enabled 0-award badges are no longer classified ZOMBIE
                "content stripped". Walkthrough pedestal step no longer emits a
                fire-remote snippet.
+    v20.41.2: SCRIPT SEARCH skips Roblox default core scripts (PlayerModule.*,
+               RbxCharacterSounds, PlayerScripts.ChatScript, Workspace.<you>.Animate)
+               so queries like "Key"/"parent" stop returning vanilla KeyCode /
+               KeyframeReached / parentUIFrame matches. Reports how many core
+               scripts were skipped when no game hit exists.
 --]]
 
 local HttpService      = game:GetService("HttpService")
@@ -324,7 +329,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.41.1"
+local ANALYZER_VERSION = "v20.41.2"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -24248,6 +24253,25 @@ local function buildGui()
     -- ========================================================================
     -- v20.15.2 · SCRIPT SEARCH — find a literal across collected scripts
     -- ========================================================================
+    -- v20.41.2: vanilla Roblox core scripts make literal searches useless
+    -- ("Key" hits KeyCode/KeyframeReached in PlayerModule/Animate; "parent"
+    -- hits parentUIFrame in ControlModule). Skip them in SCRIPT SEARCH.
+    local function _isCoreNoiseScriptFull(fullName)
+        local full = tostring(fullName or "")
+        local low = full:lower()
+        if low:find("starterplayer.playermodule", 1, true) ~= nil
+           or low:find(".playermodule.", 1, true) ~= nil
+           or low:find("rbxcharactersounds", 1, true) ~= nil
+           or low:find("playerscripts.chatscript", 1, true) ~= nil then
+            return true
+        end
+        local seg1, seg2, seg3 = full:match("^([^%.]+)%.([^%.]+)%.([^%.]+)$")
+        if seg1 == "Workspace" and seg3 == "Animate" then
+            local plr = game:GetService("Players"):FindFirstChild(seg2)
+            if plr and plr:IsA("Player") then return true end
+        end
+        return false
+    end
     searchBtn.MouseButton1Click:Connect(function()
         pcall(function() switchTab(tabOverview) end)
         local kw = hiddenInput.Text
@@ -24315,47 +24339,64 @@ local function buildGui()
                 return
             end
             local out = { "🔎 SCRIPT SEARCH · " .. kw, "──────────────────────────────" }
+            local skippedCore = 0
             if kw == "@code" then
                 out = { "🔎 8-DIGIT CODE SCAN", "──────────────────────────────" }
                 local found = 0
                 for _, s in ipairs(list) do
-                    local src = safeSource(s)
-                    if src and #src > 0 then
-                        local init2 = 1
-                        while found < 40 do
-                            local a, b, num = src:find("(%d%d%d%d%d%d%d%d)", init2)
-                            if not a then break end
-                            local before = a > 1 and src:sub(a - 1, a - 1) or ""
-                            local after = src:sub(b + 1, b + 1)
-                            if not before:match("%d") and not after:match("%d") then
-                                found = found + 1
-                                table.insert(out, string.format("%s  ← %s", num, s:GetFullName():sub(1, 60)))
+                    if _isCoreNoiseScriptFull(s:GetFullName()) then
+                        skippedCore = skippedCore + 1
+                    else
+                        local src = safeSource(s)
+                        if src and #src > 0 then
+                            local init2 = 1
+                            while found < 40 do
+                                local a, b, num = src:find("(%d%d%d%d%d%d%d%d)", init2)
+                                if not a then break end
+                                local before = a > 1 and src:sub(a - 1, a - 1) or ""
+                                local after = src:sub(b + 1, b + 1)
+                                if not before:match("%d") and not after:match("%d") then
+                                    found = found + 1
+                                    table.insert(out, string.format("%s  ← %s", num, s:GetFullName():sub(1, 60)))
+                                end
+                                init2 = b + 1
                             end
-                            init2 = b + 1
                         end
                     end
                     if found >= 40 then break end
                 end
-                if found == 0 then table.insert(out, "no 8-digit literals in collected scripts.") end
+                if found == 0 then
+                    table.insert(out, "no 8-digit literals in game scripts."
+                        .. (skippedCore > 0 and (" (skipped " .. skippedCore .. " Roblox core script(s))") or ""))
+                end
                 detailText.Text = table.concat(out, "\n")
                 pcall(function() detail.CanvasPosition = Vector2.new(0, 0) end)
                 return
             end
             local hits = 0
             for _, s in ipairs(list) do
-                local src = safeSource(s)
-                if src and #src > 0 then
-                    local pos = src:find(kw, 1, true)
-                    if pos then
-                        hits = hits + 1
-                        table.insert(out, string.format("[%d] %s", hits, s:GetFullName():sub(1, 70)))
-                        local snip = src:sub(math.max(1, pos - 220), math.min(#src, pos + 420))
-                        table.insert(out, "    " .. snip:gsub("\n", " "):sub(1, 640))
-                        if hits >= 12 then break end
+                if _isCoreNoiseScriptFull(s:GetFullName()) then
+                    skippedCore = skippedCore + 1
+                else
+                    local src = safeSource(s)
+                    if src and #src > 0 then
+                        local pos = src:find(kw, 1, true)
+                        if pos then
+                            hits = hits + 1
+                            table.insert(out, string.format("[%d] %s", hits, s:GetFullName():sub(1, 70)))
+                            local snip = src:sub(math.max(1, pos - 220), math.min(#src, pos + 420))
+                            table.insert(out, "    " .. snip:gsub("\n", " "):sub(1, 640))
+                            if hits >= 12 then break end
+                        end
                     end
                 end
             end
-            if hits == 0 then table.insert(out, "no script contains that literal.") end
+            if hits == 0 then
+                table.insert(out, "no game script contains that literal."
+                    .. (skippedCore > 0 and (" (skipped " .. skippedCore .. " Roblox core script(s))") or ""))
+            elseif skippedCore > 0 then
+                table.insert(out, "── skipped " .. skippedCore .. " Roblox core script(s) (PlayerModule / RbxCharacterSounds / Animate) ──")
+            end
             detailText.Text = table.concat(out, "\n")
             pcall(function() detail.CanvasPosition = Vector2.new(0, 0) end)
         end)

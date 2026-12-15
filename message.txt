@@ -289,6 +289,16 @@
                word-based (Stone/Sandstone/MossyLog noise gone). PassiveWatcher
                filters FPS/ping overlay UI text so 200+ FPS lines don't swamp
                the timeline.
+    v20.41.0: HiddenContentPredictor Scanner 1 (embedded). Scans client-visible
+               scripts for WaitForChild/FindFirstChild references to staged
+               content. Buckets: STRONG (no/nil timeout), MEDIUM (timeout>30 or
+               FindFirstChild recursive), WEAK (FindFirstChild non-recursive).
+               Stoplist + parent whitelist + 3-hop parent resolver (unknown
+               parent kept with unresolved reason). Runs bounded even in LITE
+               (<=200 client scripts, 4s budget LITE / 7s FULL). No scores, no
+               confidence labels, read-only. Scanner 2 / DescendantAdded hook
+               intentionally deferred until Scanner 1 is validated in-game.
+               Standalone module: HiddenContentPredictor.luau.
 --]]
 
 local HttpService      = game:GetService("HttpService")
@@ -307,7 +317,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.40.4"
+local ANALYZER_VERSION = "v20.41.0"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -9559,6 +9569,737 @@ local function collectScripts(progress, cancelled)
         end
     end
     return scripts
+end
+
+
+-- v20.41.0: HiddenContentPredictor Scanner 1 (embedded module)
+local HiddenContentPredictor
+do
+    local HCP_Players = game:GetService("Players")
+    local HCP_LocalPlayer = HCP_Players.LocalPlayer
+    HiddenContentPredictor = {}
+
+    local function hcpTrim(s)
+        return (tostring(s or ""):gsub("^%s+", ""):gsub("%s+$", ""))
+    end
+
+    local function hcpSet(list)
+        local t = {}
+        for _, v in ipairs(list) do t[tostring(v):lower()] = true end
+        return t
+    end
+
+    HiddenContentPredictor.STOP_NAMES = hcpSet({
+        "Humanoid", "HumanoidRootPart", "Head", "UpperTorso", "LowerTorso",
+        "Left Arm", "Right Arm", "Left Leg", "Right Leg",
+        "LeftUpperArm", "RightUpperArm", "LeftUpperLeg", "RightUpperLeg",
+        "LeftLowerArm", "RightLowerArm", "LeftLowerLeg", "RightLowerLeg",
+        "LeftHand", "RightHand", "LeftFoot", "RightFoot",
+        "Shirt", "Pants", "Animate", "Health", "Body Colors", "Face",
+        "RemoteEvent", "RemoteFunction", "BindableEvent", "BindableFunction",
+        "PlayerGui", "Backpack", "Character", "PlayerScripts",
+        "StarterGear", "ChestOverlay",
+        "Root", "RootPart", "Torso",
+    })
+
+    HiddenContentPredictor.PARENT_WHITELIST = hcpSet({
+        "PlayerGui", "Character", "Backpack", "StarterGui", "StarterPack",
+    })
+
+    local HCP_ROOT_NAMES = {
+        workspace = "workspace", Workspace = "workspace",
+        ReplicatedStorage = "ReplicatedStorage",
+        ReplicatedFirst = "ReplicatedFirst",
+        StarterPlayer = "StarterPlayer",
+        StarterGui = "StarterGui",
+        StarterPack = "StarterPack",
+        Lighting = "Lighting",
+        SoundService = "SoundService",
+        Chat = "Chat",
+        Players = "Players",
+    }
+
+    local function hcpLineOf(src, pos)
+        local _, n = src:sub(1, pos):gsub("\n", "")
+        return n + 1
+    end
+
+    -- extract a RHS expression starting at startPos, stopping at newline/semicolon
+    -- at bracket depth 0. maxEnd caps the scan (used so a same-line call after ';'
+    -- does not bleed into the RHS).
+    local function hcpExtractRhs(src, startPos, maxEnd)
+        local i = startPos
+        local n = math.min(#src, maxEnd or #src)
+        local depthP, depthB, depthC = 0, 0, 0
+        local quote = nil
+        while i <= n do
+            local c = src:sub(i, i)
+            if quote then
+                if c == "\\" then
+                    i = i + 2
+                else
+                    if c == quote then quote = nil end
+                    i = i + 1
+                end
+            else
+                if c == '"' or c == "'" then quote = c; i = i + 1
+                elseif c == "(" then depthP = depthP + 1; i = i + 1
+                elseif c == ")" then depthP = math.max(0, depthP - 1); i = i + 1
+                elseif c == "[" then depthB = depthB + 1; i = i + 1
+                elseif c == "]" then depthB = math.max(0, depthB - 1); i = i + 1
+                elseif c == "{" then depthC = depthC + 1; i = i + 1
+                elseif c == "}" then depthC = math.max(0, depthC - 1); i = i + 1
+                elseif depthP == 0 and depthB == 0 and depthC == 0
+                   and (c == "\n" or c == "\r" or c == ";") then
+                    break
+                else
+                    i = i + 1
+                end
+            end
+        end
+        return hcpTrim(src:sub(startPos, i - 1))
+    end
+
+    -- find the nearest assignment `local name = ...` (or line-start `name = ...`)
+    -- before beforePos. returns rhs, assignmentStart.
+    local function hcpFindAssignment(src, name, beforePos)
+        local limit = math.min(#src, math.max(0, beforePos - 1))
+        if limit <= 0 then return nil end
+        local prefix = src:sub(1, limit)
+        local bestStart, bestRhsStart
+
+        local function consider(matchStart, rhsStart)
+            if not bestStart or matchStart > bestStart then
+                bestStart, bestRhsStart = matchStart, rhsStart
+            end
+        end
+
+        local patLocal = "local%s+" .. name .. "%s*="
+        local init = 1
+        while true do
+            local s, e = prefix:find(patLocal, init)
+            if not s then break end
+            consider(s, e + 1)
+            init = e + 1
+        end
+
+        local lineStart = 1
+        while lineStart <= limit do
+            local nl = prefix:find("\n", lineStart, true)
+            local lineEnd = nl and (nl - 1) or #prefix
+            if lineStart <= lineEnd then
+                local line = prefix:sub(lineStart, lineEnd)
+                local stripped = line:match("^%s*(.-)%s*$") or ""
+                if stripped ~= "" and not stripped:find("^%-%-")
+                   and not stripped:find("^local%s") then
+                    local s, e = line:find("^%s*" .. name .. "%s*=")
+                    if s and line:sub(e + 1, e + 1) ~= "=" then
+                        consider(lineStart + s - 1, lineStart + e)
+                    end
+                end
+            end
+            if not nl then break end
+            lineStart = nl + 1
+        end
+
+        if not bestRhsStart then return nil end
+        return hcpExtractRhs(src, bestRhsStart, limit), bestStart
+    end
+
+    -- if expr ends with `base:Method(args)` return base, Method, args
+    local function hcpPopTrailingCall(expr)
+        expr = hcpTrim(expr)
+        if expr:sub(-1) ~= ")" then return nil end
+        local depth = 0
+        local openPos
+        for i = #expr, 1, -1 do
+            local c = expr:sub(i, i)
+            if c == ")" then
+                depth = depth + 1
+            elseif c == "(" then
+                depth = depth - 1
+                if depth == 0 then openPos = i; break end
+            end
+        end
+        if not openPos then return nil end
+        local before = hcpTrim(expr:sub(1, openPos - 1))
+        local base, method = before:match("^(.*):([%a_][%w_]*)$")
+        if not base then return nil end
+        local args = expr:sub(openPos + 1, #expr - 1)
+        return hcpTrim(base), method, args
+    end
+
+    -- parse `base.field["field"].Child...`; returns base, fields, computedIndex
+    local function hcpParseAccessChain(expr)
+        expr = hcpTrim(expr)
+        local base, rest = expr:match("^([%a_][%w_]*)(.*)$")
+        if not base then return nil end
+        local fields = {}
+        local i = 1
+        while i <= #rest do
+            local c = rest:sub(i, i)
+            if c == "." then
+                local name, e = rest:match("^%.([%a_][%w_]*)()", i)
+                if not name then return nil end
+                fields[#fields + 1] = name
+                i = e
+            elseif c == "[" then
+                local name, e = rest:match("^%[%s*[\"']([^\"']+)[\"']%s*%]()", i)
+                if not name then
+                    local close = rest:find("]", i, true)
+                    if not close then return nil end
+                    return base, fields, true
+                end
+                fields[#fields + 1] = name
+                i = e
+            else
+                return nil
+            end
+        end
+        return base, fields, false
+    end
+
+    local function hcpStripLastSegment(path)
+        local parts = {}
+        for seg in tostring(path or ""):gmatch("[^%.]+") do parts[#parts + 1] = seg end
+        if #parts <= 1 then return "" end
+        table.remove(parts)
+        return table.concat(parts, ".")
+    end
+
+    local function hcpRootFromExpr(expr, scriptInst)
+        expr = hcpTrim(expr)
+        if expr == "" then return nil end
+        if expr == "workspace" or expr == "Workspace" or expr == "game.Workspace"
+           or expr == "game:GetService(\"Workspace\")" or expr == "game:GetService('Workspace')" then
+            return "workspace"
+        end
+        if expr == "script" then
+            if scriptInst then return scriptInst:GetFullName() end
+            return nil
+        end
+        if expr == "LocalPlayer" or expr == "game.Players.LocalPlayer"
+           or expr == "Players.LocalPlayer" then
+            return "Players." .. tostring(HCP_LocalPlayer and HCP_LocalPlayer.Name or "LocalPlayer")
+        end
+        local svc = expr:match('^game[:%.]GetService%(%s*["\']([^"\']+)["\']%s*%)$')
+            or expr:match('^GetService%(%s*["\']([^"\']+)["\']%s*%)$')
+            or expr:match('^game[:%.]([%a_][%w_]*)$')
+        if svc then
+            if svc == "Workspace" then return "workspace" end
+            return HCP_ROOT_NAMES[svc] or svc
+        end
+        if HCP_ROOT_NAMES[expr] then return HCP_ROOT_NAMES[expr] end
+        return nil
+    end
+
+    local function hcpFindInstanceByPath(path)
+        if type(path) ~= "string" or path == "" or path == "unknown" then return nil end
+        local parts = {}
+        for seg in path:gmatch("[^%.]+") do parts[#parts + 1] = seg end
+        if #parts == 0 then return nil end
+        local root = nil
+        local rootName = parts[1]
+        if rootName == "workspace" or rootName == "Workspace" then
+            root = workspace
+        elseif rootName == "Players" then
+            root = HCP_Players
+        else
+            pcall(function() root = game:GetService(rootName) end)
+        end
+        if not root then return nil end
+        local cur = root
+        for i = 2, #parts do
+            local seg = parts[i]
+            local child = cur:FindFirstChild(seg)
+            if not child and i == 2 then
+                pcall(function() child = cur:FindFirstChild(seg, true) end)
+            end
+            if not child then return nil end
+            cur = child
+        end
+        return cur
+    end
+
+    -- mutual recursion: resolveExpr <-> resolveVariable
+    local hcpResolveExpr
+    local function hcpResolveVariable(name, beforePos, depth, seen, ctx)
+        if depth >= 3 then
+            return nil, 0, "resolver chain exceeded 3 hops at hop " .. tostring(depth + 1)
+        end
+        if seen[name] then
+            return nil, 0, "cyclic local variable at hop " .. tostring(depth + 1)
+        end
+        seen[name] = true
+        local rhs, assignPos = hcpFindAssignment(ctx.src, name, beforePos)
+        if not rhs or rhs == "" then
+            seen[name] = nil
+            return nil, 0, "unresolvable expression (variable without local assignment) at hop " .. tostring(depth + 1)
+        end
+        local path, hops, unres = hcpResolveExpr(rhs, assignPos, depth + 1, seen, ctx)
+        seen[name] = nil
+        if path then
+            return path, (hops or 0) + 1, unres
+        end
+        return nil, (hops or 0) + 1, unres
+    end
+
+    local function hcpResolveBaseName(base, beforePos, depth, seen, ctx)
+        if base == "workspace" or base == "Workspace" then return "workspace", 0 end
+        if base == "script" then
+            if ctx.script then return ctx.script:GetFullName(), 0 end
+            return nil, 0, "unresolvable script reference at hop " .. tostring(depth + 1)
+        end
+        if base == "LocalPlayer" then
+            return "Players." .. tostring(HCP_LocalPlayer and HCP_LocalPlayer.Name or "LocalPlayer"), 0
+        end
+        if base == "game" then
+            return nil, 0, "unresolvable expression (game data model) at hop " .. tostring(depth + 1)
+        end
+        if HCP_ROOT_NAMES[base] then return HCP_ROOT_NAMES[base], 0 end
+        return hcpResolveVariable(base, beforePos, depth, seen, ctx)
+    end
+
+    hcpResolveExpr = function(expr, beforePos, depth, seen, ctx)
+        expr = hcpTrim(expr)
+        local hop = depth + 1
+        if expr == "" then
+            return nil, 0, "unresolvable expression (empty) at hop " .. tostring(hop)
+        end
+        if not expr:find("[\"']") then
+            expr = hcpTrim(expr:gsub("%-%-.*$", ""))
+        end
+
+        local rootPath = hcpRootFromExpr(expr, ctx.script)
+        if rootPath then return rootPath, 0, nil end
+
+        local base, method, args = hcpPopTrailingCall(expr)
+        if base then
+            if method == "WaitForChild" or method == "FindFirstChild"
+               or method == "FindFirstChildWhichIsA" then
+                local childName = args:match('^%s*["\']([^"\']+)["\']')
+                local basePath, baseHops, baseUnres = hcpResolveExpr(base, beforePos, depth, seen, ctx)
+                if basePath and childName then
+                    return basePath .. "." .. childName, (baseHops or 0) + 1, baseUnres
+                end
+                return nil, (baseHops or 0) + 1,
+                    baseUnres or ("unresolvable call base at hop " .. tostring(hop))
+            elseif method == "GetService" then
+                local svc = args:match('^%s*["\']([^"\']+)["\']')
+                if svc then
+                    if svc == "Workspace" then return "workspace", 1, nil end
+                    return HCP_ROOT_NAMES[svc] or svc, 1, nil
+                end
+            end
+            return nil, 0, "unresolvable call expression (:" .. tostring(method) .. "()) at hop " .. tostring(hop)
+        end
+
+        local chainBase, fields, computedIndex = hcpParseAccessChain(expr)
+        if chainBase then
+            if computedIndex then
+                return nil, 0, "unresolvable table index at hop " .. tostring(hop)
+            end
+            local basePath, baseHops, baseUnres = hcpResolveBaseName(chainBase, beforePos, depth, seen, ctx)
+            if not basePath then
+                return nil, baseHops or 0, baseUnres
+            end
+            local path = basePath
+            for _, f in ipairs(fields or {}) do
+                if f == "Parent" then
+                    path = hcpStripLastSegment(path)
+                else
+                    path = path .. "." .. f
+                end
+            end
+            -- field access is part of the same expression; only variable hops and
+            -- Wait/FindFirstChild lookups count toward chain depth.
+            return path, baseHops or 0, baseUnres
+        end
+
+        return nil, 0, "unresolvable expression at hop " .. tostring(hop)
+    end
+
+    -- receiver expression immediately before the `:` at colonPos
+    local function hcpExtractReceiver(src, colonPos)
+        local i = colonPos - 1
+        while i >= 1 and src:sub(i, i):match("%s") do i = i - 1 end
+        if i < 1 then return "" end
+        local endI = i
+        local depthP, depthB = 0, 0
+        while i >= 1 do
+            local c = src:sub(i, i)
+            if c == ")" then
+                depthP = depthP + 1
+            elseif c == "(" then
+                if depthP == 0 then break end
+                depthP = depthP - 1
+            elseif c == "]" then
+                depthB = depthB + 1
+            elseif c == "[" then
+                if depthB == 0 then break end
+                depthB = depthB - 1
+            elseif depthP == 0 and depthB == 0 and not c:match("[%w_%.:]") then
+                break
+            end
+            i = i - 1
+        end
+        return hcpTrim(src:sub(i + 1, endI))
+    end
+
+    local function hcpResolveParentAt(src, colonPos, scriptInst)
+        local receiver = hcpExtractReceiver(src, colonPos)
+        if receiver == "" then
+            return nil, 0, "unresolvable expression (empty receiver) at hop 1"
+        end
+        local seen = {}
+        local ctx = { src = src, script = scriptInst }
+        return hcpResolveExpr(receiver, colonPos, 0, seen, ctx)
+    end
+
+    local function hcpPathHasWhitelist(path)
+        for seg in tostring(path or ""):gmatch("[^%.]+") do
+            if HiddenContentPredictor.PARENT_WHITELIST[seg:lower()] then
+                return true
+            end
+        end
+        return false
+    end
+
+    local function hcpIsWorkspacePath(path)
+        return type(path) == "string" and (path == "workspace" or path:sub(1, 10) == "workspace.")
+    end
+
+    local function hcpSafeDescendants(root, cap, timeLimit)
+        local out = {}
+        if not root then return out end
+        cap = cap or 8000
+        timeLimit = timeLimit or 2
+        local t0 = os.clock()
+        local queue = { root }
+        local qi = 1
+        local qn = 1
+        while qi <= qn do
+            if #out >= cap or (os.clock() - t0) > timeLimit then break end
+            local node = queue[qi]
+            qi = qi + 1
+            local ok, kids = pcall(function() return node:GetChildren() end)
+            if ok and type(kids) == "table" then
+                for i = 1, #kids do
+                    local ch = kids[i]
+                    out[#out + 1] = ch
+                    if #out >= cap then break end
+                    qn = qn + 1
+                    queue[qn] = ch
+                end
+            end
+            if qi % 200 == 0 then
+                pcall(function() task.wait() end)
+            end
+        end
+        return out
+    end
+
+    local function hcpCollectClientScripts()
+        local list, seen = {}, {}
+        local function addFrom(root, wantModules, weight)
+            if not root then return end
+            local desc = hcpSafeDescendants(root, 8000, 2)
+            for _, d in ipairs(desc) do
+                if #list >= 450 then return end
+                if not seen[d] and d:IsA("LuaSourceContainer") then
+                    local isLocal = d:IsA("LocalScript")
+                    local isModule = d:IsA("ModuleScript")
+                    if isLocal or (wantModules and isModule) then
+                        seen[d] = true
+                        local name = (d:GetFullName() or ""):lower()
+                        local priority = 0
+                        if name:find("quest", 1, true) or name:find("event", 1, true)
+                           or name:find("hidden", 1, true) or name:find("secret", 1, true)
+                           or name:find("spawn", 1, true) or name:find("gift", 1, true)
+                           or name:find("nerba", 1, true) or name:find("timer", 1, true)
+                           or name:find("portal", 1, true) or name:find("room", 1, true)
+                           or name:find("chest", 1, true) or name:find("zone", 1, true) then
+                            priority = 1
+                        end
+                        list[#list + 1] = { inst = d, weight = weight, priority = priority }
+                    end
+                end
+            end
+        end
+
+        local starterPlayer = game:GetService("StarterPlayer")
+        local ps = HCP_LocalPlayer and HCP_LocalPlayer:FindFirstChild("PlayerScripts")
+        addFrom(ps, true, 1)
+        addFrom(starterPlayer, true, 2)
+        addFrom(game:GetService("StarterGui"), false, 3)
+        addFrom(game:GetService("StarterPack"), true, 4)
+        addFrom(game:GetService("ReplicatedStorage"), true, 5)
+
+        table.sort(list, function(a, b)
+            if a.priority ~= b.priority then return a.priority > b.priority end
+            if a.weight ~= b.weight then return a.weight < b.weight end
+            return a.inst:GetFullName() < b.inst:GetFullName()
+        end)
+        return list
+    end
+
+    local MAX_CLIENT_SCRIPTS = 200
+    local HCP_BYTECODE_CAP = 1000000
+    local HCP_DECOMPILE_TIMEOUT = 0.75
+    local hcpSourceCache = setmetatable({}, { __mode = "k" })
+
+    local function hcpDefaultGetSource(inst, stats)
+        local cached = hcpSourceCache[inst]
+        if cached ~= nil then
+            if cached then
+                stats.sourceRead = stats.sourceRead + 1
+                return cached
+            end
+            stats.sourceSkipped = stats.sourceSkipped + 1
+            return nil
+        end
+        local src
+        local ok, s = pcall(function() return inst.Source end)
+        if ok and type(s) == "string" and #s > 0 then src = s end
+        if not src then
+            local bc = ""
+            pcall(function() bc = getscriptbytecode(inst) or "" end)
+            if #bc > HCP_BYTECODE_CAP then
+                hcpSourceCache[inst] = false
+                stats.sourceSkipped = stats.sourceSkipped + 1
+                return nil
+            end
+            local t0 = os.clock()
+            local ok2, res = pcall(function() return decompile(inst) end)
+            if ok2 and type(res) == "string" and #res > 0
+               and (os.clock() - t0) < HCP_DECOMPILE_TIMEOUT then
+                src = res
+            end
+        end
+        hcpSourceCache[inst] = src or false
+        if src then
+            stats.sourceRead = stats.sourceRead + 1
+            return src
+        end
+        stats.sourceSkipped = stats.sourceSkipped + 1
+        return nil
+    end
+
+    local function hcpIsDroppedParent(path)
+        if not path or path == "" then return false end
+        return hcpPathHasWhitelist(path)
+    end
+
+    local WAIT_PATTERN = ':[Ww]aitForChild%(%s*["\']([^"\']+)["\']%s*,?%s*([%w_%.%-]*)%s*%)'
+    local FIND_PATTERN = ':[Ff]indFirstChild%(%s*["\']([^"\']+)["\']%s*,?%s*([%w_]*)%s*%)'
+
+    function HiddenContentPredictor.scanClientScripts(opts)
+        opts = opts or {}
+        local stats = {
+            candidates = 0, selected = 0, scanned = 0,
+            sourceRead = 0, sourceSkipped = 0, budgetCut = false,
+            droppedStop = 0, droppedParent = 0, droppedTimeout = 0,
+        }
+        local buckets = { strong = {}, medium = {}, weak = {} }
+        local list = hcpCollectClientScripts()
+        stats.candidates = #list
+        local selected = {}
+        for i = 1, math.min(MAX_CLIENT_SCRIPTS, #list) do
+            selected[i] = list[i].inst
+        end
+        stats.selected = #selected
+        local getSource = opts.getSource or hcpDefaultGetSource
+        local budget = opts.lite and 4.0 or 7.0
+        local t0 = os.clock()
+        local cancelled = opts.cancelled or function() return false end
+        local seenHit = {}
+
+        local function scanPattern(inst, scriptFull, src, pattern, isWait)
+            local init = 1
+            while true do
+                if cancelled() then return end
+                local s, e, name, arg = src:find(pattern, init)
+                if not s then break end
+                init = e + 1
+                if name and name ~= "" then
+                    local lowerName = name:lower()
+                    if HiddenContentPredictor.STOP_NAMES[lowerName] then
+                        stats.droppedStop = stats.droppedStop + 1
+                    else
+                        local bucket, callNote
+                        local argTrim = hcpTrim(arg)
+                        if isWait then
+                            if argTrim == "" then
+                                bucket = "strong"; callNote = "no timeout"
+                            elseif argTrim:lower() == "nil" then
+                                bucket = "strong"; callNote = "nil timeout (infinite)"
+                            else
+                                local t = tonumber(argTrim)
+                                if t and t > 30 then
+                                    bucket = "medium"; callNote = "timeout " .. argTrim .. "s"
+                                else
+                                    bucket = nil; stats.droppedTimeout = stats.droppedTimeout + 1
+                                end
+                            end
+                        else
+                            local recursive = argTrim:lower() == "true"
+                            bucket = recursive and "medium" or "weak"
+                            callNote = recursive and "recursive" or "non-recursive"
+                        end
+                        if bucket then
+                            local parentPath, hops, unres = hcpResolveParentAt(src, s, inst)
+                            if hcpIsDroppedParent(parentPath) then
+                                stats.droppedParent = stats.droppedParent + 1
+                            else
+                                local line = hcpLineOf(src, s)
+                                local key = tostring(scriptFull) .. ":" .. tostring(line)
+                                    .. ":" .. tostring(s) .. ":" .. lowerName
+                                if not seenHit[key] then
+                                    seenHit[key] = true
+                                    local callText
+                                    if isWait then
+                                        if argTrim == "" then
+                                            callText = string.format(':WaitForChild("%s")  [no timeout]', name)
+                                        else
+                                            callText = string.format(':WaitForChild("%s", %s)  [%s]', name, argTrim, callNote)
+                                        end
+                                    else
+                                        if argTrim:lower() == "true" then
+                                            callText = string.format(':FindFirstChild("%s", true)  [recursive]', name)
+                                        else
+                                            callText = string.format(':FindFirstChild("%s")  [non-recursive]', name)
+                                        end
+                                    end
+                                    table.insert(buckets[bucket], {
+                                        name = name,
+                                        parentPath = parentPath,
+                                        hops = hops or 0,
+                                        unresolved = unres,
+                                        source = scriptFull,
+                                        line = line,
+                                        callText = callText,
+                                        bucket = bucket,
+                                    })
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+
+        for i, inst in ipairs(selected) do
+            if cancelled() then break end
+            if (os.clock() - t0) > budget then
+                stats.budgetCut = true
+                break
+            end
+            stats.scanned = stats.scanned + 1
+            local okName, fullName = pcall(function() return inst:GetFullName() end)
+            if not okName or type(fullName) ~= "string" then fullName = tostring(inst.Name) end
+            local src = getSource(inst, stats)
+            if type(src) == "string" and #src > 0 then
+                scanPattern(inst, fullName, src, WAIT_PATTERN, true)
+                scanPattern(inst, fullName, src, FIND_PATTERN, false)
+            end
+            if opts.onProgress and (i % 20 == 0) then
+                pcall(opts.onProgress, i, #selected)
+            end
+        end
+        return buckets, stats, t0
+    end
+
+    function HiddenContentPredictor.buildReport(opts)
+        opts = opts or {}
+        local buckets, stats = HiddenContentPredictor.scanClientScripts(opts)
+        local out = {}
+        local function push(s) out[#out + 1] = s end
+
+        push("╔══════════════════════════════════════════════╗")
+        push("║  🔮 HIDDEN CONTENT PREDICTOR (Scanner 1)      ║")
+        push("╚══════════════════════════════════════════════╝")
+        push("   predicts staged hidden content from client-visible references only.")
+        push("   not universal (~60-70% of quest content at best); limits:")
+        push("   covers content the client must name to use (WaitForChild/FindFirstChild).")
+        push("   does NOT cover: pure server-triggered spawns, dynamically-built names")
+        push("   (\"Room_\"..id), or purely decorative hidden content. evidence only —")
+        push("   no confidence score; you decide.")
+        push(string.format("   client scripts: %d candidate(s) · scanned %d · source read %d · skipped %d%s",
+            stats.candidates, stats.scanned, stats.sourceRead, stats.sourceSkipped,
+            stats.budgetCut and " · budget cut" or ""))
+        push(string.format("   hits: strong %d · medium %d · weak %d  (dropped: stop %d · parent-filter %d · short-timeout %d)",
+            #buckets.strong, #buckets.medium, #buckets.weak,
+            stats.droppedStop, stats.droppedParent, stats.droppedTimeout))
+        push("")
+
+        local function emitBucket(title, list, maxShown)
+            if #list == 0 then return end
+            push("█ " .. title)
+            push("")
+            for i, h in ipairs(list) do
+                if i > maxShown then
+                    push(string.format("   ...and %d more in this bucket", #list - maxShown))
+                    push("")
+                    break
+                end
+                push(string.format("[%d] expected: %q", i, h.name))
+                local status, compound = nil, false
+                if h.parentPath and h.parentPath ~= "" then
+                    local inst = hcpFindInstanceByPath(h.parentPath)
+                    if inst then
+                        local okCh, kids = pcall(function() return #inst:GetChildren() end)
+                        if okCh and kids == 0 then
+                            status = "exists, empty"
+                        else
+                            status = "exists"
+                        end
+                    elseif hcpIsWorkspacePath(h.parentPath) then
+                        if (h.hops or 0) >= 2 then
+                            compound = true
+                            status = "NOT in workspace yet — compound evidence"
+                        else
+                            status = "NOT in workspace yet"
+                        end
+                    else
+                        status = "not present at scan time"
+                    end
+                    push(string.format("    parent: %s  [%s]", h.parentPath, status))
+                else
+                    local note = h.unresolved or "resolver chain did not resolve"
+                    push(string.format("    parent: unknown  [resolver chain hit %s]", note))
+                end
+                local srcShort = tostring(h.source or "?")
+                if #srcShort > 78 then srcShort = srcShort:sub(1, 75) .. "..." end
+                push(string.format("    source: %s line %d", srcShort, h.line or 0))
+                push("    call: " .. h.callText)
+                local hopN = h.hops or 0
+                local hopWord = (hopN == 1) and "hop" or "hops"
+                if h.unresolved and h.parentPath and h.parentPath ~= "" then
+                    push(string.format("    resolver chain: %d %s, 1 unresolved — %s",
+                        hopN, hopWord, tostring(h.unresolved)))
+                else
+                    push(string.format("    resolver chain: %d %s, %d unresolved",
+                        hopN, hopWord, h.unresolved and 1 or 0))
+                end
+                if compound then
+                    push(string.format("    flag: parent and child both staged server-side, chain depth %d", h.hops or 0))
+                end
+                push("")
+            end
+        end
+
+        emitBucket("STRONG BUCKET (infinite WaitForChild)", buckets.strong, 12)
+        emitBucket("MEDIUM BUCKET (timeout > 30, or FindFirstChild recursive)", buckets.medium, 12)
+        emitBucket("WEAK BUCKET (FindFirstChild non-recursive — often noise)", buckets.weak, 8)
+
+        if #buckets.strong == 0 and #buckets.medium == 0 and #buckets.weak == 0 then
+            push("   (no WaitForChild/FindFirstChild references survived the filters in the scanned client scripts)")
+            push("")
+        end
+        push("══════════════════════════════════════════════════════════════════════")
+        push("")
+        return table.concat(out, "\n")
+    end
 end
 
 -- expanded discovery: scripts (literal + concatenated), instance values, attributes, module returns
@@ -21789,6 +22530,26 @@ local function buildGui()
             push(srText)
         elseif not okSR then
             diagNote("buildStartReconText error: " .. tostring(srText))
+        end
+
+        -- v20.41.0: HIDDEN CONTENT PREDICTOR — Scanner 1 (client-visible
+        -- WaitForChild/FindFirstChild references to staged content).
+        do
+            local okHCP, hcpText = pcall(function()
+                if not HiddenContentPredictor then return nil end
+                return HiddenContentPredictor.buildReport({
+                    lite = LITE_MODE == true,
+                    cancelled = cancelled,
+                })
+            end)
+            if okHCP and type(hcpText) == "string" and #hcpText > 0 then
+                -- push line-by-line (push() truncates single strings > 4000 chars)
+                for line in (hcpText .. "\n"):gmatch("(.-)\n") do
+                    push(line)
+                end
+            elseif not okHCP then
+                diagNote("HiddenContentPredictor error: " .. tostring(hcpText))
+            end
         end
 
         push(synthText)

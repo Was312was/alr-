@@ -276,6 +276,19 @@
                code-caps (ClockTime/Brightness attrs); engine object names
                (PlayerSpawn3, TPPart1, Part2, Cam1, Cube.013) no longer
                classify as alnum-code/phrase-hint; OTHER LEADS deduped.
+    v20.40.4: "Coming Soon" scan fixes. Upcoming placeholder badges (enabled,
+               0 awards, placeholder name/desc) skip QIE/walkthrough steps and
+               print a wait-for-release notice. Removed all paste-to-run
+               teleport/firetouch/click/prompt/remote-replay snippets from the
+               report (analyzer is read-only; manual interaction only). QIE
+               fallback remotes/parts/prompts/textboxes no longer become
+               "Fire ..." / "Hold ..." leads; linked remote leads require a
+               real badge token (kills "teleport" generic link). WorldHint:
+               Tree8/Tree7-style numbered props, UUIDs, and lowercase hyphen
+               slugs no longer classify as codes; hint-prop matching is now
+               word-based (Stone/Sandstone/MossyLog noise gone). PassiveWatcher
+               filters FPS/ping overlay UI text so 200+ FPS lines don't swamp
+               the timeline.
 --]]
 
 local HttpService      = game:GetService("HttpService")
@@ -294,7 +307,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.40.3"
+local ANALYZER_VERSION = "v20.40.4"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -2803,8 +2816,22 @@ function PassiveWatcher.start()
         local UI_HOOK_MAX = 250
         local function _isPlaceholderUi(txt)
             local l = tostring(txt or ""):lower():gsub("%s+$", "")
-            return l == "no-name" or l == "no-desc" or l == "nil"
-                or l == "null" or l == "n/a" or l == "none"
+            if l == "no-name" or l == "no-desc" or l == "nil"
+               or l == "null" or l == "n/a" or l == "none" then
+                return true
+            end
+            -- v20.40.4: FPS/ping/memory overlay labels (executor HUD or game
+            -- stats) churned 200+ UI_TEXT events per scan and drowned quest text.
+            if l:match("^%s*%d+%.?%d*%s*fps") or l:find(" fps", 1, true)
+               or l:find("fps (", 1, true) then
+                return true
+            end
+            if l:match("^%s*ping") or l:find("ping:", 1, true) or l:find("ping :", 1, true)
+               or l:find("frame time", 1, true) or l:find("memory:", 1, true)
+               or l:match("^%s*%d+%.?%d*%s*ms%s*$") then
+                return true
+            end
+            return false
         end
         local function _isCountdown(txt)
             local low = tostring(txt or ""):lower()
@@ -3678,7 +3705,7 @@ function Hypotheses.generate(ctx)
         if pK == "REMOTE" and cK == "ATTR_CHG" then
             rec = {
                 icon = "💡", score = pair.score + 20, confidence = conf,
-                text = string.format("Firing remote %s likely triggers attribute %s (%dx, ~%dms lag).",
+                text = string.format("Remote %s correlates with attribute %s (%dx, ~%dms lag) — observe by hand.",
                     pD, cD, pair.count, lagMs),
             }
         elseif pK == "REMOTE" and cK == "INV_ADD" then
@@ -4573,7 +4600,9 @@ end
 -- SkinTonePickerFrame.HexCodeBox, ThemeVoting) were listed as code boxes.
 ADMIN_TEXTBOX_PATHS = { "moderategui", "admingui", "devconsole", "moderationpanel",
     "hexcodebox", "colorpickerframe", "skintonepicker", "eyelashcolorpicker",
-    "votingframe", "savedoutfits" }
+    "votingframe", "savedoutfits",
+    -- v20.40.4: inventory/UI search boxes are not passcode inputs
+    "searchbar", "searchslot", "inventorypage" }
 function _isAdminTextBox(path)
     local p = tostring(path or ""):lower()
     for _, s in ipairs(ADMIN_TEXTBOX_PATHS) do
@@ -5867,10 +5896,12 @@ end
 local WorldHintScanner = {}
 WorldHintScanner._cache = {}
 
+-- v20.40.4: dropped "stone"/"log"/"paint" (matched Sandstone/Headstone/
+-- MossyLog/bookshelf decor silently) — see tokenized _isHintProp below.
 local HINT_PROP_TOKENS = {
     "sign","note","chalkboard","plaque","scroll","tablet","rune","inscription",
-    "book","poster","banner","paper","message","stone","engraving","mural",
-    "letter","diary","journal","paint","etching","carving","graffiti","log",
+    "book","poster","banner","paper","message","engraving","mural",
+    "letter","diary","journal","etching","carving","graffiti",
 }
 
 local QUESTY_ATTR_KEYS = {
@@ -5899,6 +5930,20 @@ local _NON_CODE_IDENT = {
     ["workspace"] = true, ["replicatedstorage"] = true,
 }
 
+-- v20.40.4: generic numbered map props (Tree8, Rock3, Tile12...) are scenery,
+-- not codes. Checked only for the "<stem><digits>" alnum-code shape.
+local _GENERIC_NUMBERED_PROP_STEMS = {
+    tree=true, rock=true, stone=true, bush=true, plant=true, flower=true,
+    grass=true, tile=true, brick=true, wall=true, door=true, gate=true,
+    fence=true, path=true, node=true, point=true, marker=true, anchor=true,
+    border=true, lamp=true, bench=true, chair=true, table=true, post=true,
+    sign=true, plot=true, prop=true, deco=true, decoration=true, object=true,
+    cube=true, plane=true, mesh=true, model=true, part=true, spawn=true,
+    cam=true, camera=true, focus=true, light=true, floor=true, leaf=true,
+    branch=true, log=true, vine=true, root=true, crystal=true, ore=true,
+    stair=true, stairs=true, step=true, platform=true, block=true,
+}
+
 -- v20.24.4: engine/PascalCase identifiers that satisfy the base64 charset
 -- (PlayerSpawn3, SecretLabCameras, HumanoidRootPart…) are names, not codes.
 ENGINE_IDENT_SUBSTRINGS = {
@@ -5918,6 +5963,10 @@ function _codeShape(s)
     local trim = s:gsub("^%s+",""):gsub("%s+$","")
     if #trim < 2 or #trim > 120 then return nil end
     local lowTrim = trim:lower()
+    -- v20.40.4: UUIDs and lowercase hyphen slugs (station-town-path-node-0,
+    -- plot-yard-border-plot-6-back-right) are instance IDs, not passcodes.
+    if trim:match("^%x+%-%x+%-%x+%-%x+%-%x+$") then return nil end
+    if trim:match("^[%l%d]+(%-[%l%d]+)+$") then return nil end
     -- pure numeric code
     if trim:match("^%d%d%d+$") then return "numeric" end
     -- v20.40.3: decimal numbers (7.676388740539551, -12.683, 0.316) are
@@ -5937,7 +5986,25 @@ function _codeShape(s)
     -- v20.40.3: engine-style object names (PlayerSpawn3, TPPart1, Part2, Cam1,
     -- Focus5, Cube.013...) flooded world-hint "codes" with map props. Reject
     -- them before the alnum-code / phrase-hint classifications.
+    local genericStem = lowTrim:match("^(%a+)%d+$")
+    local genericSuffix = false
+    if genericStem then
+        local PROP_WORDS = {
+            "part","spawn","cam","camera","focus","light","door","wall","floor",
+            "tree","rock","bush","plant","flower","log","node","point","prop",
+            "cube","plane","mesh","model","tile","step","block","crystal","ore",
+            "post","sign","lamp","bench","chair","table","gate","fence","path",
+            "border","vine","root","leaf","branch","pillar","crate","chest",
+        }
+        for _, w in ipairs(PROP_WORDS) do
+            if #genericStem >= #w and genericStem:sub(-#w) == w then
+                genericSuffix = true; break
+            end
+        end
+    end
     local genericObjectName = _looksLikeEngineIdent(lowTrim)
+        or genericSuffix
+        or (genericStem ~= nil and _GENERIC_NUMBERED_PROP_STEMS[genericStem] == true)
         or lowTrim:match("^%a*part%d+$") ~= nil
         or lowTrim:match("^%a*spawn%d+$") ~= nil
         or lowTrim:match("^%a*cam%d+$") ~= nil
@@ -5970,9 +6037,16 @@ end
 function _isHintProp(inst)
     local ok, n = pcall(function() return inst.Name end)
     if not ok then return false end
-    local lc = n:lower()
+    -- v20.40.4: word-based match (CamelCase/separators/digits split), so
+    -- "Sandstone Paving"/"Headstone"/"MossyLog"/"bookshelf" no longer match
+    -- sign/stone/log/book substrings. "Stone Bench" still matches only if the
+    -- prop itself is named like a sign/note/plaque etc.
+    local spaced = tostring(n):gsub("(%l)(%u)", "%1 %2"):gsub("(%a)(%d)", "%1 %2")
+        :gsub("[^%w]+", " "):lower()
+    local toks = {}
+    for w in spaced:gmatch("%S+") do toks[w] = true end
     for _, t in ipairs(HINT_PROP_TOKENS) do
-        if lc:find(t, 1, true) then return t end
+        if toks[t] then return t end
     end
     return false
 end
@@ -7223,7 +7297,8 @@ function CrossSourceLinker.build(cold, badgeName, badgeDesc)
 
     -- 5) Remotes (never generic / read-only) --------------------------------
     for _, r in ipairs(cold.candidateRemotes or {}) do
-        if not _isGenericUiRemote(r.path) and not _isReadOnlyRemote(r.path) then
+        if (r._relevance or 0) > 0 and not _isGenericUiRemote(r.path)
+           and not _isReadOnlyRemote(r.path) then
             local argStr = ""
             if r.argShapes and next(r.argShapes) then
                 local shapes = {}
@@ -7234,7 +7309,7 @@ function CrossSourceLinker.build(cold, badgeName, badgeDesc)
                 argStr = " with " .. table.concat(shapes, " | "):sub(1, 120)
             end
             local lead = newLead(string.format(
-                "Fire %s%s — name matches the badge/quest tokens.", r.path, argStr),
+                "Remote %s%s shares badge/quest tokens — use the normal in-game interaction (no auto-fire).", r.path, argStr),
                 { tokenOverlap = math.max(1, r._relevance or 1) })
             -- v20.26.2: a remote that only matched "badge"/"event"/"quest" is a
             -- weak generic match; demote it so class-specific evidence wins.
@@ -7266,13 +7341,19 @@ function CrossSourceLinker.build(cold, badgeName, badgeDesc)
 
     -- 5.5) Linked remotes — remote name shares a distinctive word with a
     -- workspace surface (FlightTrialResult ↔ ActivitiesTest.FlightTrial).
+    -- v20.40.4: linked remotes must share an actual badge token, not a generic
+    -- map word like "teleport" (SugarWorldAnchor teleporter matched a
+    -- teleportToDestinationComplete remote on a "Coming Soon" badge).
     for _, lr in ipairs(cold.linkedRemotes or {}) do
-        local lead = newLead(string.format(
-            "Fire %s — it shares %q with %s. Try it while interacting there.",
-            lr.path, lr.shared, lr.anchor),
-            { bonus = 450, tokenOverlap = 2, confidence = "medium" })
-        addEv(lead, "remote", lr.path, "shared word: " .. lr.shared)
-        addEv(lead, "workspace", lr.anchor, "shared word: " .. lr.shared)
+        local sharedLow = tostring(lr.shared or ""):lower()
+        if tokens[sharedLow] and not GENERIC_LEAD_TOKENS[sharedLow] then
+            local lead = newLead(string.format(
+                "Remote %s shares %q with %s — inspect it while interacting there by hand (no auto-fire).",
+                lr.path, lr.shared, lr.anchor),
+                { bonus = 300, tokenOverlap = 1, confidence = "medium" })
+            addEv(lead, "remote", lr.path, "shared word: " .. lr.shared)
+            addEv(lead, "workspace", lr.anchor, "shared word: " .. lr.shared)
+        end
     end
 
     -- 5.6) UI mission text — the game literally states the objective.
@@ -8366,52 +8447,62 @@ function QIE.coldHypotheses(cold)
 
     -- Candidate remotes by name (read-only getters are queries, not triggers)
     for _, r in ipairs(cold.candidateRemotes or {}) do
-        local ro = _isReadOnlyRemote(r.path)
-        table.insert(out, {
-            icon = ro and "🔎" or "📡",
-            score = ro and 40 or 200,
-            confidence = ro and "low" or "medium",
-            text = ro and string.format("Query remote %s (%s) — READ-ONLY, not an award trigger.",
-                r.path, r.class)
-                or string.format("Remote %s (%s) name matches award/check/verify pattern — candidate trigger.",
-                    r.path, r.class),
-        })
+        if (r._relevance or 0) > 0 then
+            local ro = _isReadOnlyRemote(r.path)
+            table.insert(out, {
+                icon = ro and "🔎" or "📡",
+                score = ro and 40 or 200,
+                confidence = ro and "low" or "medium",
+                text = ro and string.format("Query remote %s (%s) — READ-ONLY, not an award trigger.",
+                    r.path, r.class)
+                    or string.format("Remote %s (%s) shares a badge token — inspect; trigger via normal interaction only.",
+                        r.path, r.class),
+            })
+        end
     end
 
     -- Module-config leaked codes
     for _, mc in ipairs(cold.moduleConfigs or {}) do
-        table.insert(out, {
-            icon = "🔓", score = 400, confidence = "high",
-            text = string.format("Config %s = %q found in %s — likely a passcode/answer to supply.",
-                mc.key, mc.value, mc.script),
-        })
+        if (mc._relevance or 0) > 0 then
+            table.insert(out, {
+                icon = "🔓", score = 400, confidence = "high",
+                text = string.format("Config %s = %q found in %s — likely a passcode/answer to supply.",
+                    mc.key, mc.value, mc.script),
+            })
+        end
     end
 
     -- Suspicious parts
     for _, p in ipairs(cold.suspiciousParts or {}) do
-        local score = (p.reason == "invisible-collidable") and 180 or 120
-        table.insert(out, {
-            icon = "👁", score = score, confidence = "medium",
-            text = string.format("Suspicious part: %s  (%s)", p.path, p.reason),
-        })
+        if (p._relevance or 0) > 0 then
+            local score = (p.reason == "invisible-collidable") and 180 or 120
+            table.insert(out, {
+                icon = "👁", score = score, confidence = "medium",
+                text = string.format("Suspicious part: %s  (%s)", p.path, p.reason),
+            })
+        end
     end
 
     -- Interesting prompts
     for _, p in ipairs(cold.interestingPrompts or {}) do
-        table.insert(out, {
-            icon = "🖐", score = 150, confidence = "medium",
-            text = string.format("ProximityPrompt at %s  — action=%q object=%q hold=%.1fs",
-                p.path, p.action, p.object, p.hold or 0),
-        })
+        if (p._relevance or 0) > 0 then
+            table.insert(out, {
+                icon = "🖐", score = 150, confidence = "medium",
+                text = string.format("ProximityPrompt at %s  — action=%q object=%q hold=%.1fs",
+                    p.path, p.action, p.object, p.hold or 0),
+            })
+        end
     end
 
     -- TextBoxes (code-entry UIs)
     for _, tb in ipairs(cold.textBoxes or {}) do
-        table.insert(out, {
-            icon = "⌨", score = 170, confidence = "medium",
-            text = string.format("Code-entry TextBox %s  — placeholder=%q. Try values from config leaks + decoded args above.",
-                tb.path, tb.placeholder),
-        })
+        if (tb._relevance or 0) > 0 and not _isAdminTextBox(tb.path) then
+            table.insert(out, {
+                icon = "⌨", score = 170, confidence = "medium",
+                text = string.format("Code-entry TextBox %s  — placeholder=%q. Try values from config leaks + decoded args above.",
+                    tb.path, tb.placeholder),
+            })
+        end
     end
 
     -- Description gates not yet satisfied — turn them into hypotheses too
@@ -8678,14 +8769,14 @@ function QIE.synthesize(cold, badgeName, badgeDesc)
         end
     end
     for _, mc in ipairs(cold.moduleConfigs or {}) do
-        if relevant(mc) or cold._fallbackUsed then
-            nudge(string.format("Try the leaked code `%s` (found as %s in %s) on any TextBox or a `:FireServer` with a string arg.",
+        if relevant(mc) then
+            nudge(string.format("Config value `%s` (found as %s in %s) may be an in-game code/answer — try it on the matching UI box.",
                 mc.value, mc.key, mc.script))
         end
     end
     for _, r in ipairs(cold.candidateRemotes or {}) do
-        if (relevant(r) or cold._fallbackUsed) and not _isGenericUiRemote(r.path)
-           and (cold._fallbackUsed or not _isReadOnlyRemote(r.path)) then
+        if relevant(r) and not _isGenericUiRemote(r.path)
+           and not _isReadOnlyRemote(r.path) then
             -- v20.17.5: show arg shape(s) from real caller sites
             local argStr = ""
             if r.argShapes and next(r.argShapes) then
@@ -8696,12 +8787,12 @@ function QIE.synthesize(cold, badgeName, badgeDesc)
                 table.sort(shapes, function(a, b) return a < b end)
                 argStr = " · existing callers fire with: " .. table.concat(shapes, " | "):sub(1, 180)
             end
-            nudge(string.format("Fire  %s  — matches `%s` (rel=%d)%s",
+            nudge(string.format("Remote  %s  shares `%s` (rel=%d)%s — informational; trigger via normal in-game interaction.",
                 r.path, r.matched or "?", r._relevance or 0, argStr))
         end
     end
     for _, tb in ipairs(cold.textBoxes or {}) do
-        if (relevant(tb) or cold._fallbackUsed) and not _isAdminTextBox(tb.path) then
+        if relevant(tb) and not _isAdminTextBox(tb.path) then
             local handlerNote = ""
             if tb.handlers and #tb.handlers > 0 then
                 for _, h in ipairs(tb.handlers) do
@@ -8719,21 +8810,21 @@ function QIE.synthesize(cold, badgeName, badgeDesc)
         end
     end
     for _, p in ipairs(cold.interestingPrompts or {}) do
-        if relevant(p) or cold._fallbackUsed then
-            nudge(string.format("Hold %s on %s for %.1fs — prompt hint: %q.",
-                p.action ~= "" and p.action or "E", p.path, p.hold or 0,
-                p.object ~= "" and p.object or "(blank — often the secret ones)"))
+        if relevant(p) then
+            nudge(string.format("Prompt at %s — press %s for %.1fs in game (hint: %q).",
+                p.path, p.action ~= "" and p.action or "E", p.hold or 0,
+                p.object ~= "" and p.object or "(blank)"))
         end
     end
     for _, part in ipairs(cold.suspiciousParts or {}) do
-        if relevant(part) or cold._fallbackUsed then
-            nudge(string.format("Approach / touch %s  (%s).", part.path, part.reason))
+        if relevant(part) then
+            nudge(string.format("Location worth inspecting on foot: %s  (%s).", part.path, part.reason))
         end
     end
 
     -- 4) decoded obfuscated args become concrete suggestions
     for _, d in ipairs(QIE.decodedArgs or {}) do
-        nudge(string.format("Fire remote %s with the decoded literal `%s` (via %s).",
+        nudge(string.format("Remote %s carries decoded literal `%s` (via %s) — informational; trigger via normal gameplay.",
             d.remote or "?", tostring(d.result):sub(1, 60), d.method or "?"))
     end
 
@@ -13766,7 +13857,7 @@ local function buildGui()
                         kind = "transfer-data",
                         script = scriptName,
                         method = "SetTeleportSetting/InitFn",
-                        context = "quest-state passed between places — inspect to spoof",
+                        context = "quest-state passed between places — informational only",
                     })
                 end
             end
@@ -14743,70 +14834,14 @@ local function buildGui()
     end
 
     -- ========================================================================
-    -- v20.2: LEGITIMATE REPLAY MACRO GENERATOR
-    -- formats a corpus handshake into a clean copy-pasteable Luau snippet.
-    -- includes CFrame teleports, task.wait between fires, and a badge-poll tail
-    -- so the executor knows when the handshake succeeded.
+    -- v20.2: replay macro generator (DISABLED in v20.40.4 — read-only analyzer;
+    -- never emits CFrame teleports or scripted remote firing).
     -- ========================================================================
     local function generateReplayMacro(badgeId, handshakeEntries, badgeName)
-        if not handshakeEntries or #handshakeEntries == 0 then return nil end
-        local lines = {}
-        local function emit(s) table.insert(lines, s) end
-
-        emit(string.format("-- 📋 LEGITIMATE REPLAY MACRO · badge %d (%s)",
-            badgeId, tostring(badgeName or "?"):sub(1, 40)))
-        emit("-- auto-generated from captured handshake. paste into executor and run.")
-        emit("local LP = game:GetService(\"Players\").LocalPlayer")
-        emit("local TS = game:GetService(\"TeleportService\")")
-        emit("local BS = game:GetService(\"BadgeService\")")
-        emit("")
-        emit("local function tp(x, y, z)")
-        emit("    local c = LP.Character or LP.CharacterAdded:Wait()")
-        emit("    local hrp = c:WaitForChild(\"HumanoidRootPart\")")
-        emit("    hrp.CFrame = CFrame.new(x, y, z)")
-        emit("end")
-        emit("")
-
-        local prevClock = nil
-        for i, e in ipairs(handshakeEntries) do
-            -- delay from previous fire
-            if prevClock and e.clock then
-                local dt = e.clock - prevClock
-                if dt > 0.1 then
-                    emit(string.format("task.wait(%.2f)", math.min(dt, 10.0)))
-                end
-            end
-            -- teleport before first fire if position captured
-            if i == 1 and e.pos then
-                emit(string.format("tp(%.1f, %.1f, %.1f)", e.pos.X, e.pos.Y, e.pos.Z))
-                emit("task.wait(0.5) -- let server register position")
-            end
-            -- emit the fire
-            local method = e.method or "FireServer"
-            local args = e.args or ""
-            local path = e.remote or "?"
-            if not path:find("game") then path = path end
-            emit(string.format("local ok_%d = pcall(function()", i))
-            emit(string.format("    %s:%s(%s)", path, method, args))
-            emit("end)")
-            if e.pos then
-                emit(string.format("-- fired at (%.0f, %.0f, %.0f)",
-                    e.pos.X, e.pos.Y, e.pos.Z))
-            end
-            prevClock = e.clock
-        end
-
-        emit("")
-        emit("-- badge poll tail — confirms the replay worked")
-        emit(string.format("local gotIt = false"))
-        emit(string.format("for i = 1, 10 do"))
-        emit(string.format("    task.wait(1)"))
-        emit(string.format("    local ok, has = pcall(function() return BS:UserHasBadgeAsync(LP.UserId, %d) end)",
-            badgeId))
-        emit(string.format("    if ok and has then gotIt = true break end"))
-        emit(string.format("end"))
-        emit(string.format("print(gotIt and \"✓ replay worked\" or \"✗ replay did not pop badge\")"))
-        return table.concat(lines, "\n")
+        -- v20.40.4: disabled. Analyzer is read-only: no CFrame teleports and no
+        -- scripted remote firing/replay output. Captured handshakes are shown
+        -- as observation data in the live log only.
+        return nil
     end
 
     -- ========================================================================
@@ -19016,47 +19051,47 @@ local function buildGui()
             push("   ⚰ dead-code tier: code-paths gone, but environment may remain.")
             if #liveListeners > 0 then
                 push("   1. ⚡ LIVE LISTENERS detected above — try interacting with them physically.")
-                push("   2. teleport to listener coords, equip required item (if 'wear/equip'), touch.")
+                push("   2. walk to the listener coords, equip required item (if 'wear/equip'), touch by hand.")
                 push("   3. some devs leave server-scripts running after disabling badge — worth testing.")
             elseif #weirdHints > 0 or #locations > 0 then
-                push("   1. no live listeners but weird-name parts exist. teleport to them.")
+                push("   1. no live listeners but weird-name parts exist. walk to those coords.")
                 push("   2. physical interaction (touch/prompt) even on dead badges sometimes fires.")
-                push("   3. enable fullbright + ESP to see hidden triggers.")
+                push("   3. inspect nearby hidden triggers manually.")
             else
                 push("   1. likely truly dead. badge-page remains but award-path is gone.")
                 push("   2. only Roblox themselves can re-enable. appeal is impossible for player.")
             end
         elseif #scriptHits == 0 and (closureHits == nil or #closureHits == 0) and #triggers == 0 then
             if #locations > 0 or #weirdHints > 0 then
-                push("   1. no code-reachable path. teleport to location/weird-name coords above.")
-                push("   2. physically interact (touch / prompt / click) at each location.")
-                push("   3. enable fullbright + ESP to see hidden triggers.")
+                push("   1. no code-reachable path. walk to location/weird-name coords above.")
+                push("   2. physically interact (touch / prompt / click) at each location by hand.")
+                push("   3. inspect nearby hidden triggers manually.")
             else
                 push("   1. zero client-side path. this is AFK or legit-play only.")
-                push("   2. if 'survive/endure' quest → use Anti-AFK.")
-                push("   3. if location-based → sub-place teleport.")
+                push("   2. if 'survive/endure' quest → wait in-game normally (stay active by hand).")
+                push("   3. if location-based → use the game's own entrance to the sub-place.")
             end
         elseif #triggers > 0 then
-            push("   1. direct trigger found — try firing the RemoteEvent in 'award triggers' section.")
-            push("   2. if validation fails, spoof attributes in 'live log' first.")
+            push("   1. direct trigger found — follow the in-game interaction path in 'award triggers' by hand.")
+            push("   2. analyzer is read-only; it does not fire remotes or alter attributes.")
         elseif topType:find("FIND") or topType:find("REACH") then
             push("   1. this is a find/reach quest. go to LOCATION ANCHORS / HUNT TARGETS above.")
-            push("   2. enable ESP on matched workspace entities.")
+            push("   2. walk to matched workspace locations and inspect by hand.")
         elseif topType:find("SURVIVE") or topType:find("TIMED") then
-            push("   1. this is a survive/timed quest. use Anti-AFK + wait.")
-            push("   2. if 'minutes' mentioned → afk that long.")
+            push("   1. this is a survive/timed quest. play normally and wait.")
+            push("   2. if 'minutes' mentioned → stay in-game that long.")
         elseif topType:find("COLLECT") or topType:find("GATHER") then
-            push("   1. collection quest. ESP all matching workspace entities.")
-            push("   2. touch/pickup each in sequence.")
+            push("   1. collection quest. visit the matching workspace locations listed above.")
+            push("   2. touch/pickup each by hand in sequence.")
         elseif topType:find("INTERACT") or topType:find("DIALOGUE") then
             push("   1. dialogue/interact quest. find NPCs with matching keywords.")
-            push("   2. trigger dialog via FireServer with correct choice-IDs.")
+            push("   2. talk to the NPC in-game and pick the corresponding dialogue option.")
         elseif topType:find("WEAR") or topType:find("EQUIP") then
             push("   1. wear/equip quest. ensure item is equipped before interaction.")
             push("   2. check 'how-to-trigger' for validation conditions.")
         else
             push("   1. check 'how-to-trigger synthesis' and 'award triggers' below.")
-            push("   2. attribute-spoof LocalPlayer with ranked-entity keys.")
+            push("   2. follow the normal in-game interaction by hand (read-only report).")
         end
         push("")
 
@@ -20480,16 +20515,11 @@ local function buildGui()
                 push("")
             end
 
-            -- v20.2: emit the clean replay macro
-            local macro = generateReplayMacro(b.id, corpusEntry.remotes, b.name)
+            -- v20.40.4: replay macros (CFrame teleports + remote firing) were
+            -- removed to keep the analyzer strictly read-only. The captured
+            -- handshake remains in the live log for manual inspection only.
+            local macro = nil
             if macro then
-                push("╔══════════════════════════════════════════════╗")
-                push("║  📋 LEGITIMATE REPLAY MACRO (copy-paste)      ║")
-                push("╚══════════════════════════════════════════════╝")
-                for line in macro:gmatch("[^\n]*") do push("   " .. line) end
-                push("")
-                push("   ⚠ server-authoritative games may still reject if pos/state missing.")
-                push("   ⚠ if replay fails, re-run NetCorr live — dev may have patched.")
                 push("")
             end
         end
@@ -20559,7 +20589,7 @@ local function buildGui()
             for reason, count in pairs(uniqueReasons) do
                 push(string.format("   • %s  (×%d scripts)", reason, count))
             end
-            push("   ↑ AVOID fly/TP/noclip in this game — use legit movement or remote-bypass.")
+            push("   ↑ stay on normal manual gameplay only — analyzer is read-only and does not bypass anti-cheat.")
             push("")
         end
 
@@ -20692,66 +20722,56 @@ local function buildGui()
             end
         end
 
-        -- ╔════ v18.6: TELEPORT BYPASS CANDIDATES ════╗
+        -- ╔════ v18.6: TELEPORT MECHANISMS (informational, read-only) ════╗
         if tpHits and #tpHits > 0 then
             push("╔══════════════════════════════════════════════╗")
-            push("║  🚪 TELEPORT BYPASS CANDIDATES                ║")
+            push("║  🚪 TELEPORT / ENTRY MECHANISMS (OBSERVED)    ║")
             push("╚══════════════════════════════════════════════╝")
-            push("   skip prerequisite steps and jump straight into the quest sub-place.")
-            push("   base wars → trials, world // zero → OG dungeon, etc.")
+            push("   read-only observations of how the game moves players between places.")
+            push("   no scripts/snippets are emitted — use the normal in-game path by hand.")
             push("")
             for i, t in ipairs(tpHits) do
                 if i > 12 then
                     push(string.format("   ...and %d more", #tpHits - 12)); break
                 end
                 if t.kind == "direct" then
-                    push(string.format("   [%d] 🎯 DIRECT  TeleportService:%s(%d)",
+                    push(string.format("   [%d] 🎯 DIRECT  TeleportService:%s → place %d",
                         i, t.method, t.placeId or 0))
-                    push(string.format("        script: %s", (t.script or ""):sub(1, 60)))
+                    push(string.format("        script: %s", (t.script or ""):sub(1, 50)))
                     if t.context and #t.context > 0 then
                         push("        gated by: " .. t.context)
                     end
-                    push(string.format("        → RUN: game:GetService(\"TeleportService\"):%s(%d, game:GetService(\"Players\").LocalPlayer)",
-                        t.method, t.placeId or 0))
+                    push("        → informational: enter this destination through the game's normal UI/entrance.")
                 elseif t.kind == "shared-instance" then
                     push(string.format("   [%d] 👥 SHARED  TeleportToPlaceInstance(%d)",
                         i, t.placeId or 0))
-                    push(string.format("        script: %s", (t.script or ""):sub(1, 60)))
-                    push("        → requires a running instance JobId; grab from PublicServer list API")
+                    push(string.format("        script: %s", (t.script or ""):sub(1, 50)))
+                    push("        → informational: game joins a specific server instance.")
                 elseif t.kind == "private-reserve" then
                     push(string.format("   [%d] 🔒 PRIVATE  ReserveServer(%d)",
                         i, t.placeId or 0))
-                    push(string.format("        script: %s", (t.script or ""):sub(1, 60)))
-                    push("        → ReserveServer returns a code → feed to TeleportToPrivateServer")
+                    push(string.format("        script: %s", (t.script or ""):sub(1, 50)))
+                    push("        → informational: private-server join path, not actionable read-only.")
                 elseif t.kind == "remote" then
-                    push(string.format("   [%d] 📡 REMOTE  %s:FireServer()",
+                    push(string.format("   [%d] 📡 REMOTE ROUTE  %s",
                         i, t.remoteName or "?"))
-                    push(string.format("        script: %s", (t.script or ""):sub(1, 60)))
-                    -- v19: show extracted callsite args
+                    push(string.format("        script: %s", (t.script or ""):sub(1, 50)))
                     if t.uniqueArgs and #t.uniqueArgs > 0 then
-                        push(string.format("        🎯 ARGS FOUND (%d unique pattern%s):",
-                            #t.uniqueArgs, #t.uniqueArgs == 1 and "" or "s"))
+                        push(string.format("        observed args: %d pattern(s)", #t.uniqueArgs))
                         for ai, argStr in ipairs(t.uniqueArgs) do
-                            if ai > 5 then
-                                push(string.format("           ...and %d more", #t.uniqueArgs - 5))
-                                break
-                            end
+                            if ai > 3 then break end
                             local shown = argStr == "" and "(no args)" or argStr
-                            push(string.format("           · %s:FireServer(%s)",
-                                t.remoteName, shown:sub(1, 100)))
+                            push(string.format("           · %s", shown:sub(1, 80)))
                         end
-                        if t.callsites and #t.callsites > 0 then
-                            push(string.format("        🗂 %d callsite(s) found across scripts", #t.callsites))
-                        end
-                        push("        → paste the exact call above into your executor to replay")
+                        push("        → informational only — do not replay remotes; use normal gameplay.")
                     else
-                        push("        → no client callsites found. inspect args via Net Correlator")
+                        push("        → no client callsites found; use normal gameplay to reach it.")
                     end
                 elseif t.kind == "transfer-data" then
                     push(string.format("   [%d] 📦 TRANSFER-DATA  %s",
                         i, t.method or "?"))
-                    push(string.format("        script: %s", (t.script or ""):sub(1, 60)))
-                    push("        → quest-state passed between places; can be spoofed on arrival")
+                    push(string.format("        script: %s", (t.script or ""):sub(1, 50)))
+                    push("        → quest-state is passed between places; follow the normal route.")
                 elseif t.kind == "physical-touch" then
                     -- v20.5 FIX #17: physical teleport pad
                     local proxStr = t.proximity and string.format(" [%.0f studs away]", t.proximity) or ""
@@ -20769,19 +20789,11 @@ local function buildGui()
                     if #tags > 0 then
                         push("        flags: " .. table.concat(tags, ", "))
                     end
-                    push("        → PASTE to remote-trigger (no physical movement needed):")
-                    push(string.format(
-                        "          local hrp=game.Players.LocalPlayer.Character.HumanoidRootPart"))
-                    push(string.format(
-                        "          firetouchinterest(hrp, workspace:FindFirstChild(\"%s\",true), 0)",
-                        (t.partName or ""):gsub('"', '\\"')))
-                    push(string.format(
-                        "          task.wait(0.1); firetouchinterest(hrp, workspace:FindFirstChild(\"%s\",true), 1)",
-                        (t.partName or ""):gsub('"', '\\"')))
+                    push("        → informational only: walk to the location and touch it by hand if reachable.")
                 end
                 push("")
             end
-            push("   ⚠ AC may flag unexpected cross-place teleports — check anti-cheat section.")
+            push("   ⚠ stay on normal manual gameplay; the analyzer is read-only and emits no auto-teleport/touch scripts.")
             push("")
         end
 
@@ -20792,7 +20804,7 @@ local function buildGui()
             push("╚══════════════════════════════════════════════╝")
             push("   intra-place teleport mechanisms. wells, holes, time machines,")
             push("   portals, warps, mirrors — anything that MOVES you INSIDE this place.")
-            push("   (different from cross-place teleport bypass above.)")
+            push("   (different from cross-place teleport mechanisms above.)")
             push("")
             local nameMatchCount, mechMatchCount = 0, 0
             for _, p in ipairs(inPlacePortals) do
@@ -20814,18 +20826,12 @@ local function buildGui()
                     push(string.format("        prompt text: '%s'", p.promptText:sub(1, 50)))
                 end
                 if p.pos and p.interaction ~= "script-driven" then
-                    push(string.format(
-                        "        → TP + touch-fire:\n"
-                     .. "          local hrp=game.Players.LocalPlayer.Character.HumanoidRootPart\n"
-                     .. "          hrp.CFrame = CFrame.new(%.0f, %.0f, %.0f)\n"
-                     .. "          task.wait(0.3)\n"
-                     .. "          local t = workspace:FindFirstChild('%s', true)\n"
-                     .. "          if t then firetouchinterest(hrp, t, 0); task.wait(0.1); firetouchinterest(hrp, t, 1) end",
-                        p.pos.X, p.pos.Y, p.pos.Z, p.name))
+                    push(string.format("        → walk to (%.0f, %.0f, %.0f) and interact by hand if reachable.",
+                        p.pos.X, p.pos.Y, p.pos.Z))
                 end
                 push("")
             end
-            push(string.format("   ↑ %d by name-match, %d by mechanism-match (Touched → CFrame teleport)",
+            push(string.format("   ↑ %d by name-match, %d by mechanism-match (informational; manual interaction only)",
                 nameMatchCount, mechMatchCount))
             push("")
         end
@@ -20864,17 +20870,9 @@ local function buildGui()
                         keyStr, holdStr, math.floor(b.maxActivationDistance or 10)))
                 end
                 if b.pos then
-                    push(string.format("        → TP + activate:"))
-                    push(string.format("          local hrp=game.Players.LocalPlayer.Character.HumanoidRootPart"))
-                    push(string.format("          hrp.CFrame = CFrame.new(%.0f, %.0f, %.0f)",
-                        b.pos.X, b.pos.Y + 3, b.pos.Z))
-                    if b.isClickDetector then
-                        push(string.format("          task.wait(0.3); fireclickdetector(workspace:FindFirstChild(\"%s\", true):FindFirstChildOfClass(\"ClickDetector\"))",
-                            (b.parentName or ""):gsub('"', '\\"')))
-                    else
-                        push(string.format("          task.wait(0.3); fireproximityprompt(workspace:FindFirstChild(\"%s\", true):FindFirstChildOfClass(\"ProximityPrompt\"))",
-                            (b.parentName or ""):gsub('"', '\\"')))
-                    end
+                    push(string.format("        → walk to (%.0f, %.0f, %.0f) and %s by hand.",
+                        b.pos.X, b.pos.Y + 3, b.pos.Z,
+                        b.isClickDetector and "click it" or "press the prompt key"))
                 end
                 push("")
             end
@@ -21245,7 +21243,7 @@ local function buildGui()
                 end
                 push("")
             end
-            push("   ⚠ use ESP to visualize · firetouchinterest on each to collect")
+            push("   ⚠ informational locations only — walk to each and touch/collect by hand.")
             push("")
         end
 
@@ -21399,6 +21397,23 @@ local function buildGui()
                 end
             end
         end
+        -- v20.40.4: upcoming/pre-release placeholder badges ("Coming Soon",
+        -- "Something new is on its way.", 0 awards, enabled) have no trigger
+        -- yet — suppress speculative walkthrough/QIE leads and say wait.
+        local isUpcoming = false
+        do
+            local nm = tostring(_wkBadge.name or ""):lower()
+            local ds = tostring(_wkBadge.description or ""):lower()
+            local placeholderMeta = nm:find("coming soon", 1, true) ~= nil
+                or nm == "???" or nm == "??"
+                or ds:find("something new is on its way", 1, true) ~= nil
+                or ds:find("coming soon", 1, true) ~= nil
+                or ds:find("stay tuned", 1, true) ~= nil
+                or ds:find("to be announced", 1, true) ~= nil
+            if placeholderMeta and (_wkBadge.awardedCount or 0) == 0 and not isRetired then
+                isUpcoming = true
+            end
+        end
         local step = 0
         local function wstep(txt)
             step = step + 1
@@ -21419,6 +21434,16 @@ local function buildGui()
                 _wkBadge.awardedCount or 0))
             push("      below for archaeology only — don't waste time on the walkthrough.")
             push("")
+        elseif isUpcoming then
+            push("")
+            push("   🕒 UPCOMING PLACEHOLDER — content not released yet.")
+            push("")
+            push(string.format("      · enabled=%s on roblox site but 0 awards ever",
+                tostring(_wkBadge.enabled)))
+            push("      · name/description is a pre-release placeholder (\"Coming Soon\")")
+            push("      · no client-side trigger exists yet — wait for the update/event,")
+            push("        then re-scan when awards > 0 or the description changes")
+            push("")
         elseif isPaused then
             push("")
             push("   ⏸ DISABLED — not currently awardable (event/round badge).")
@@ -21433,7 +21458,7 @@ local function buildGui()
         elseif prereqStrong > 0 then
             wstep(string.format("earn %d prerequisite badge(s) first — see list above.", prereqStrong))
         end
-        if not isRetired then
+        if not isRetired and not isUpcoming then
         -- v20.8.5 FIX #32: COLLECTIBLE PRECONDITION PRE-STEP
         -- if the badge pairs with a REWARD-PEDESTAL AND there's a structural
         -- collectible group nearby, the server almost always gates claim on
@@ -21501,10 +21526,10 @@ local function buildGui()
                 if t.kind == "direct" and t.placeId then direct = t; break end
             end
             if direct then
-                wstep(string.format("BYPASS: teleport directly to place %d (skips overworld setup).",
+                wstep(string.format("observed teleport destination: place %d — use the game's normal entrance (no auto-teleport).",
                     direct.placeId))
             else
-                wstep(string.format("BYPASS available: %d teleport route(s) found — see 🚪 block.",
+                wstep(string.format("observed %d teleport mechanism(s) — informational only, see 🚪 block.",
                     #tpHits))
             end
         end
@@ -21647,7 +21672,7 @@ local function buildGui()
                         or game:GetService("ReplicatedStorage"):FindFirstChild("SetHeldItem", true) ~= nil
                 end)
                 if hasSetHeld then
-                    wstep("if @HeldItem gets set, fire SetHeldItem:FireServer() to commit")
+                    wstep("if @HeldItem gets set, commit the held item through the normal in-game interaction")
                 end
             else
                 -- v18.8 fallback: prefer remote that matches MULTIPLE badge tokens
@@ -21729,11 +21754,11 @@ local function buildGui()
         else
             wstep("touch / activate the final trigger to award the badge.")
         end
-        if step == 0 and not isRetired then
+        if step == 0 and not isRetired and not isUpcoming then
             push("   (not enough data — see RAW DATA below.)")
         end
         push("")
-        end  -- close `if not isRetired then` from FIX #45
+        end  -- close `if not isRetired then` from FIX #45 (also excludes isUpcoming)
 
         -- SYNTHESIS block (universal correlation, human-readable).
         -- computed first so its ranked entities + physical hints can feed the web.
@@ -22183,14 +22208,19 @@ local function buildGui()
         -- afterwards as corroboration, not as the primary source.
         pcall(function()
             if not QIE then return end
-            -- v20.40.3: retired badges have no live award route. Do not run
-            -- cold inference or write a solution file full of noise leads.
-            if isRetired then
+            -- v20.40.3/4: retired and upcoming-placeholder badges have no live
+            -- client-side route. Do not run cold inference or write a noisy solution.
+            if isRetired or isUpcoming then
                 push("")
                 push(string.format("╔════ QUEST INFERENCE ENGINE %s (zero-prior-knowledge first) ════╗", ANALYZER_VERSION))
-                push("   🚫 RETIRED badge — inference skipped (no current award route).")
-                push(string.format("   historical awards: %d · enabled=false · 0%% win rate · last update %d days ago",
-                    _wkBadge.awardedCount or 0, daysSinceUpdate))
+                if isRetired then
+                    push("   🚫 RETIRED badge — inference skipped (no current award route).")
+                    push(string.format("   historical awards: %d · enabled=false · 0%% win rate · last update %d days ago",
+                        _wkBadge.awardedCount or 0, daysSinceUpdate))
+                else
+                    push("   🕒 UPCOMING PLACEHOLDER — inference skipped (content not released yet).")
+                    push("   No client-side trigger exists yet; wait for the update/event, then re-scan.")
+                end
                 push("   Nothing to act on here; speculative leads are intentionally suppressed.")
                 push("")
                 return
@@ -23310,7 +23340,7 @@ local function buildGui()
             push("")
             push("workflow:")
             push("  1. note a remote path + arg pattern above")
-            push("  2. open your executor, paste: remote:FireServer(<args>)")
+            push("  2. trigger the matching interaction by hand in-game (analyzer does not fire remotes)")
             push("  3. watch Net Correlator / badge poll for a pop")
             push("  4. if it pops, the handshake goes to corpus automatically")
             push("")

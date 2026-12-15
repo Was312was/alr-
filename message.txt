@@ -267,6 +267,15 @@
                a crash latch in last_phase.txt forces LITE on the next run for
                any place whose previous run ended mid-phase. Discover passes
                are traced too.
+    v20.40.3: report-noise fixes from the Piggy "???" scan. Retired badges
+               (enabled=false, 0% win, >60d) now skip QIE entirely instead of
+               emitting high-confidence leads + solution file. Passive-UI
+               tokens drop lobby/game-title/stop words and are specificity-
+               filtered; UI mission leads are skipped when tokens came from
+               passive UI (circular). Decimal numbers no longer classify as
+               code-caps (ClockTime/Brightness attrs); engine object names
+               (PlayerSpawn3, TPPart1, Part2, Cam1, Cube.013) no longer
+               classify as alnum-code/phrase-hint; OTHER LEADS deduped.
 --]]
 
 local HttpService      = game:GetService("HttpService")
@@ -285,7 +294,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.40.2"
+local ANALYZER_VERSION = "v20.40.3"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -4614,6 +4623,22 @@ local R_STOP_WORDS = {
     ["against"]=1,["before"]=1,["after"]=1,["above"]=1,["below"]=1,
     ["because"]=1,["if"]=1,["it"]=1,["they"]=1,["them"]=1,["their"]=1,
     ["we"]=1,["our"]=1,["us"]=1,["no"]=1,["not"]=1,["so"]=1,
+    -- v20.40.3: lobby/map-infrastructure words that made "Piggy Voting - N"
+    -- and Workspace.Spawns.Part become relevance tokens for placeholder badges.
+    ["part"]=1,["parts"]=1,["workspace"]=1,["spawn"]=1,["spawns"]=1,
+    ["voting"]=1,["vote"]=1,["votes"]=1,["selected"]=1,["next"]=1,
+}
+
+-- v20.40.3: extra noise filtered only when tokens are derived from passive
+-- UI/lobby observation for a generic "???" badge. These words are legitimate
+-- in real badge descriptions, so they stay out of R_STOP_WORDS.
+local PASSIVE_UI_NOISE_TOKENS = {
+    ["escaped"]=true, ["congratulations"]=true, ["completed"]=true,
+    ["return"]=true, ["claim"]=true, ["prize"]=true, ["continue"]=true,
+    ["journey"]=true, ["bot"]=true, ["skin"]=true, ["book"]=true,
+    ["carnival"]=true, ["kill"]=true, ["kills"]=true, ["unlock"]=true,
+    ["daily"]=true, ["escape"]=true, ["round"]=true, ["rounds"]=true,
+    ["intermission"]=true, ["waiting"]=true, ["timer"]=true,
 }
 
 function BadgeRelevance.isNoise(text)
@@ -5895,8 +5920,12 @@ function _codeShape(s)
     local lowTrim = trim:lower()
     -- pure numeric code
     if trim:match("^%d%d%d+$") then return "numeric" end
-    -- ALL-CAPS-DIGITS-DASHES
-    if trim:match("^[A-Z0-9_%-%.]+$") and trim:find("%d") and #trim >= 4 then return "code-caps" end
+    -- v20.40.3: decimal numbers (7.676388740539551, -12.683, 0.316) are
+    -- attributes/version floats, not passcodes.
+    if trim:match("^%-?%d+%.%d+$") then return nil end
+    -- ALL-CAPS-DIGITS-DASHES (must include an uppercase letter; all-digit
+    -- strings were handled above, decimals rejected above)
+    if trim:match("^[A-Z0-9_%-%.]+$") and trim:find("%d") and trim:find("%u") and #trim >= 4 then return "code-caps" end
     -- base64-shaped (must contain a digit AND a symbol/padding or >=16 chars;
     -- reject engine/PascalCase identifiers like PlayerSpawn3 / SecretLabCameras)
     if #trim >= 12 and #trim % 4 == 0 and trim:match("^[A-Za-z0-9+/]+=*$")
@@ -5905,12 +5934,31 @@ function _codeShape(s)
        and not _NON_CODE_IDENT[lowTrim] and not _looksLikeEngineIdent(lowTrim) then
         return "base64"
     end
+    -- v20.40.3: engine-style object names (PlayerSpawn3, TPPart1, Part2, Cam1,
+    -- Focus5, Cube.013...) flooded world-hint "codes" with map props. Reject
+    -- them before the alnum-code / phrase-hint classifications.
+    local genericObjectName = _looksLikeEngineIdent(lowTrim)
+        or lowTrim:match("^%a*part%d+$") ~= nil
+        or lowTrim:match("^%a*spawn%d+$") ~= nil
+        or lowTrim:match("^%a*cam%d+$") ~= nil
+        or lowTrim:match("^%a*camera%d+$") ~= nil
+        or lowTrim:match("^%a*focus%d+$") ~= nil
+        or lowTrim:match("^%a*light%d+$") ~= nil
+        or lowTrim:match("^%a*door%d+$") ~= nil
+        or lowTrim:match("^%a*wall%d+$") ~= nil
+        or lowTrim:match("^%a*floor%d+$") ~= nil
+        or lowTrim:match("^part[%.%d]*$") ~= nil
+        or lowTrim:match("^cube[%.%d]*$") ~= nil
+        or lowTrim:match("^plane[%.%d]*$") ~= nil
+        or lowTrim:match("^mesh[%.%d]*$") ~= nil
     -- alphanumeric passphrase (no spaces, has digit + letter)
     if trim:match("^[%w_%-]+$") and #trim >= 5 and #trim <= 40
-       and trim:find("%a") and trim:find("%d") then return "alnum-code" end
+       and trim:find("%a") and trim:find("%d") and not genericObjectName then
+        return "alnum-code"
+    end
     -- quest-verbal hint (contains quest-like tokens, longer than one word)
     local lc = trim:lower()
-    if (lc:find("find ") or lc:find("seek ") or lc:find("secret") or lc:find("hidden")
+    if not genericObjectName and (lc:find("find ") or lc:find("seek ") or lc:find("secret") or lc:find("hidden")
         or lc:find("hint") or lc:find("clue") or lc:find("key") or lc:find("unlock")
         or lc:find("the code") or lc:find("password") or lc:find("answer is")
         or lc:find("riddle") or lc:find("quest")) and #trim >= 10 then
@@ -7228,12 +7276,16 @@ function CrossSourceLinker.build(cold, badgeName, badgeDesc)
     end
 
     -- 5.6) UI mission text — the game literally states the objective.
-    for _, phrase in ipairs(cold.uiPhrases or {}) do
-        local lead = newLead(string.format(
-            "The game's UI states the objective: %q. Do exactly that.", phrase),
-            { bonus = 950, confidence = "high" })
-        addEv(lead, "ui-text", "PlayerGui", phrase)
-        addEv(lead, "badge", badgeName or "?", "mission text")
+    -- v20.40.3: never emit when the token set itself was derived from the
+    -- observed UI (generic "???" badge, no badge metadata) — circular match.
+    if cold._tokenSource ~= "passive-observation" then
+        for _, phrase in ipairs(cold.uiPhrases or {}) do
+            local lead = newLead(string.format(
+                "The game's UI states the objective: %q. Do exactly that.", phrase),
+                { bonus = 950, confidence = "high" })
+            addEv(lead, "ui-text", "PlayerGui", phrase)
+            addEv(lead, "badge", badgeName or "?", "mission text")
+        end
     end
 
     -- 5.7) Quest tags — tag names matching a badge token.
@@ -7809,8 +7861,52 @@ function QIE.coldInference(badgeId, scripts, badgeDesc, badgeName)
         end
     end
 
+    -- v20.24.4: generic/placeholder badge name + no award site → derive tokens
+    -- from what the session actually observed (dwelt regions, UI text, tools).
+    -- v20.40.3: moved BEFORE specificity filtering and strip game-title / lobby
+    -- noise words ("Piggy Voting - N", "Next Quest in", Workspace.Spawns.Part).
+    if nameIsGeneric and #staticSites == 0 then
+        local observed = {}
+        pcall(function()
+            local now = os.clock()
+            for _, r in ipairs(PassiveWatcher.uiTextChanges or {}) do
+                if type(r.text) == "string" and (now - (r.clock or now)) <= 900 then
+                    table.insert(observed, r.text)
+                end
+            end
+            for path, tot in pairs(PassiveWatcher.regionDwell or {}) do
+                if tot >= 10 then table.insert(observed, path) end
+            end
+            for _, r in ipairs(PassiveWatcher.backpackAdds or {}) do
+                if r.name then table.insert(observed, r.name) end
+            end
+        end)
+        if #observed > 0 then
+            local derived = BadgeRelevance.tokens(nil, table.concat(observed, " "):sub(1, 4000))
+            local titleTokens = {}
+            pcall(function()
+                if game and type(game.Name) == "string" then
+                    titleTokens = BadgeRelevance.tokens(game.Name, "")
+                end
+            end)
+            local added = 0
+            for w, c in pairs(derived) do
+                if not tokens[w] and not titleTokens[w] and not PASSIVE_UI_NOISE_TOKENS[w] then
+                    tokens[w] = c
+                    added = added + 1
+                end
+            end
+            if added > 0 and tokenSource == "no-signal" then
+                tokenSource = "passive-observation"
+            end
+        end
+    end
+
     -- v20.26.8: token specificity. A token naming hundreds of instances is
     -- place-generic ("tower" in a tower game) and must not drive anchors.
+    -- v20.40.3: runs after passive-derived tokens are merged so they are
+    -- filtered too (the old order left tokens/anchors as the same table alias
+    -- and let Workspace.*Part words through).
     local genericTokens = {}
     do
         local counts, n = {}, 0
@@ -7833,36 +7929,6 @@ function QIE.coldInference(badgeId, scripts, badgeDesc, badgeName)
         if not genericTokens[tok] then anchorTokens[tok] = c end
     end
     if next(anchorTokens) == nil then anchorTokens = tokens end
-
-    -- v20.24.4: generic/placeholder badge name + no award site → derive tokens
-    -- from what the session actually observed (dwelt regions, UI text, tools).
-    if nameIsGeneric and #staticSites == 0 then
-        local observed = {}
-        pcall(function()
-            local now = os.clock()
-            for _, r in ipairs(PassiveWatcher.uiTextChanges or {}) do
-                if type(r.text) == "string" and (now - (r.clock or now)) <= 900 then
-                    table.insert(observed, r.text)
-                end
-            end
-            for path, tot in pairs(PassiveWatcher.regionDwell or {}) do
-                if tot >= 10 then table.insert(observed, path) end
-            end
-            for _, r in ipairs(PassiveWatcher.backpackAdds or {}) do
-                if r.name then table.insert(observed, r.name) end
-            end
-        end)
-        if #observed > 0 then
-            local derived = BadgeRelevance.tokens(nil, table.concat(observed, " "):sub(1, 4000))
-            local added = 0
-            for w, c in pairs(derived) do
-                if not tokens[w] then tokens[w] = c; added = added + 1 end
-            end
-            if added > 0 and tokenSource == "no-signal" then
-                tokenSource = "passive-observation"
-            end
-        end
-    end
 
     local interestingPrompts = {}
     for _, p in ipairs(world.prompts or {}) do
@@ -7953,10 +8019,12 @@ function QIE.coldInference(badgeId, scripts, badgeDesc, badgeName)
     end
 
     -- v20.26.9: UI mission text — the game states the objective in PlayerGui.
+    -- v20.40.3: skip when tokens came only from passive UI observation — the
+    -- tokens were extracted FROM this UI, so matching it back is circular.
     local uiPhrases = {}
     do
         local pg = LocalPlayer and LocalPlayer:FindFirstChildOfClass("PlayerGui")
-        if pg then
+        if pg and tokenSource ~= "passive-observation" then
             local seen = {}
             local nUI, tUI = 0, os.clock()
             for _, d in ipairs(playerGuiDescendants()) do
@@ -8710,8 +8778,10 @@ function QIE.synthesize(cold, badgeName, badgeDesc)
         end
     end
     if srv.oracleMeta and srv.oracleMeta.enabled == false then
-        table.insert(plan.notes, string.format(
-            "Public badges API says this badge is `enabled=false` — it's not yet awardable. Look for a release date or activation attribute (see dormant content), or wait for release."))
+        local _awMeta = tonumber((srv.oracleMeta.statistics or {}).awardedCount or 0) or 0
+        table.insert(plan.notes, _awMeta > 0
+            and "Public badges API says this badge is `enabled=false` — not currently awardable (event window closed or retired). Don't expect it to trigger until the dev re-enables it."
+            or "Public badges API says this badge is `enabled=false` — it's not yet awardable. Look for a release date or activation attribute (see dormant content), or wait for release.")
     end
     if srv.oracleMeta and srv.oracleMeta.statistics
        and srv.oracleMeta.statistics.awardedCount == 0 then
@@ -8939,9 +9009,14 @@ function QIE.formatSolution(plan, badgeName, badgeDesc, badgeId)
             end
             table.insert(lines, "")
         end
-        local rest = {}
+        -- v20.40.3: dedupe OTHER LEADS (identical paths emitted once per scan
+        -- entry used to repeat the same approach/touch line 3-4 times).
+        local rest, seenRest = {}, {}
         for _, a in ipairs(plan.actions) do
-            if not leadSet[a] then table.insert(rest, a) end
+            if not leadSet[a] and not seenRest[a] then
+                seenRest[a] = true
+                table.insert(rest, a)
+            end
         end
         if #rest > 0 then
             table.insert(lines, "   OTHER LEADS (single-source):")
@@ -22108,6 +22183,18 @@ local function buildGui()
         -- afterwards as corroboration, not as the primary source.
         pcall(function()
             if not QIE then return end
+            -- v20.40.3: retired badges have no live award route. Do not run
+            -- cold inference or write a solution file full of noise leads.
+            if isRetired then
+                push("")
+                push(string.format("╔════ QUEST INFERENCE ENGINE %s (zero-prior-knowledge first) ════╗", ANALYZER_VERSION))
+                push("   🚫 RETIRED badge — inference skipped (no current award route).")
+                push(string.format("   historical awards: %d · enabled=false · 0%% win rate · last update %d days ago",
+                    _wkBadge.awardedCount or 0, daysSinceUpdate))
+                push("   Nothing to act on here; speculative leads are intentionally suppressed.")
+                push("")
+                return
+            end
             push("")
             push(string.format("╔════ QUEST INFERENCE ENGINE %s (zero-prior-knowledge first) ════╗", ANALYZER_VERSION))
 

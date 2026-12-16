@@ -601,6 +601,24 @@
                can produce multiple replicated effects); header prints total
                pair count. Per Qwen: ordering is the primary filter, time
                window is a loose upper bound (jitter-tolerant).
+    v20.42.11: ServerShadowInventory — Static Server-Exposed State Inventory
+                (user asked "what do we do about server-sided stuff" — can't
+                read ServerScriptService, but the server replicates partial
+                state via ValueBase instances + Attributes). Scans
+                ReplicatedStorage + Workspace for BoolValue/NumberValue/
+                IntValue/StringValue/ObjectValue/CFrameValue/Vector3Value/
+                Color3Value/BrickColorValue/RayValue with names matching
+                quest/badge/stage/progress/secret/unlock/complete/collected/
+                found/active/enabled/hidden/revealed/solved/cleared/
+                answered/done/mission/chapter/phase/step/flag/finished
+                tokens; also Attributes on quest-named instances. Records
+                current .Value / GetAttributes() so user knows WHAT to watch
+                during play. Pure static read (no live hook). LITE-mode
+                aware (skips when LITE_MODE is set). Exposes
+                QIE.ServerShadowInventory + QIE.ServerShadow +
+                _G._BA_ServerShadowInventory. New report section "🪞 SERVER-
+                EXPOSED STATE INVENTORY" after PLAY-ORDER SEQUENCES.
+                Budget 1.5s, cap 3000 descendants, max 24 values + 24 attrs.
     v20.42.10: PlayOrderExtractor._scanOrderedTable now handles NESTED table
                 literals (common dialogue pattern `dialogues = { {text="A",
                 npc="X"}, {text="B"} }` that v20.42.5's single-level regex
@@ -725,7 +743,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.43.27"
+local ANALYZER_VERSION = "v20.42.11"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -6948,6 +6966,122 @@ end
 -- Each finding carries path + source + a `codeShape` classification so
 -- Synthesize can rank them: numeric > alnum-code > phrase-hint > mere-token.
 -- ═════════════════════════════════════════════════════════════════════════════
+
+-- ═════════════════════════════════════════════════════════════════════════════
+-- v20.42.11: ServerShadowInventory — Static Server-Exposed State Inventory.
+-- Server code lives in ServerScriptService which never replicates to client,
+-- so we can't READ server logic. But server games typically REPLICATE partial
+-- state via ValueBase instances (BoolValue/NumberValue/StringValue/IntValue/
+-- ObjectValue/CFrameValue/Vector3Value/Color3Value/BrickColorValue/RayValue)
+-- and via Attributes on named instances. Those are the server's "window"
+-- showing the client what is going on. This module surfaces them before
+-- gameplay so the user knows WHAT to watch while playing. Pure static read,
+-- no live hook. LITE-mode aware.
+-- ═════════════════════════════════════════════════════════════════════════════
+local ServerShadowInventory = {}
+
+local _SSI_QUEST_TOKENS = {
+    "quest", "badge", "stage", "progress", "secret", "unlock", "unlocked",
+    "complete", "completed", "collected", "found", "active", "enabled",
+    "hidden", "revealed", "solved", "cleared", "answered", "done",
+    "mission", "chapter", "phase", "step", "flag", "finished",
+}
+
+local _SSI_VALUE_CLASSES = {
+    BoolValue = true, NumberValue = true, IntValue = true,
+    StringValue = true, ObjectValue = true, CFrameValue = true,
+    Vector3Value = true, Color3Value = true, BrickColorValue = true,
+    RayValue = true,
+}
+
+function ServerShadowInventory._nameMatch(nameLow)
+    for _, tok in ipairs(_SSI_QUEST_TOKENS) do
+        if nameLow:find(tok, 1, true) then return tok end
+    end
+    return nil
+end
+
+function ServerShadowInventory._formatValue(v)
+    if v == nil then return "<nil>" end
+    local t = typeof(v)
+    if t == "boolean" then return v and "true" or "false" end
+    if t == "number" then return tostring(v) end
+    if t == "string" then
+        local s = v
+        if #s > 60 then return string.format("%q (len %d)", s:sub(1, 60), #s) end
+        return string.format("%q", s)
+    end
+    if t == "Instance" then
+        local okN, n = pcall(function() return v:GetFullName() end)
+        return okN and tostring(n):sub(1, 80) or ("<" .. tostring(v.ClassName or "Instance") .. ">")
+    end
+    return tostring(v):sub(1, 80)
+end
+
+function ServerShadowInventory.scan(opts)
+    opts = opts or {}
+    if opts.liteMode or LITE_MODE == true then return { values = {}, attrs = {} }, "lite-mode skipped" end
+    local cap = tonumber(opts.cap) or 3000
+    local budget = tonumber(opts.budgetSec) or 1.5
+    local maxValues = tonumber(opts.maxValues) or 24
+    local maxAttrs = tonumber(opts.maxAttrs) or 24
+    local t0 = os.clock()
+    local vals = {}
+    local attrs = {}
+
+    local roots = {}
+    local okRS, rs = pcall(function() return game:GetService("ReplicatedStorage") end)
+    if okRS and rs then table.insert(roots, rs) end
+    local okWS, ws = pcall(function() return workspace end)
+    if okWS and ws then table.insert(roots, ws) end
+
+    for _, root in ipairs(roots) do
+        if (os.clock() - t0) > budget then break end
+        local nodes = safeDescendants(root, cap, budget)
+        for _, n in ipairs(nodes) do
+            if (os.clock() - t0) > budget then break end
+            if #vals >= maxValues and #attrs >= maxAttrs then break end
+            local okC, cls = pcall(function() return n.ClassName end)
+            local nameLow = (n.Name or ""):lower()
+            local nameTok = ServerShadowInventory._nameMatch(nameLow)
+            if okC and _SSI_VALUE_CLASSES[cls] and nameTok and #vals < maxValues then
+                local okV, val = pcall(function() return n.Value end)
+                local okP, path = pcall(function() return n:GetFullName() end)
+                table.insert(vals, {
+                    name = n.Name or "?",
+                    class = cls,
+                    path = okP and tostring(path) or "?",
+                    value = okV and ServerShadowInventory._formatValue(val) or "<unreadable>",
+                    keyword = nameTok,
+                })
+            end
+            if nameTok and #attrs < maxAttrs then
+                local okA, atTbl = pcall(function() return n:GetAttributes() end)
+                if okA and atTbl and type(atTbl) == "table" then
+                    for aName, aVal in pairs(atTbl) do
+                        if #attrs >= maxAttrs then break end
+                        local okP, path = pcall(function() return n:GetFullName() end)
+                        table.insert(attrs, {
+                            instanceName = n.Name or "?",
+                            path = okP and tostring(path) or "?",
+                            attrName = tostring(aName),
+                            value = ServerShadowInventory._formatValue(aVal),
+                            keyword = nameTok,
+                        })
+                    end
+                end
+            end
+        end
+    end
+
+    table.sort(vals, function(a, b) return (a.path or "") < (b.path or "") end)
+    table.sort(attrs, function(a, b) return (a.path or "") < (b.path or "") end)
+    return { values = vals, attrs = attrs }, nil
+end
+
+_G._BA_ServerShadowInventory = ServerShadowInventory
+
+-- ═════════════════════════════════════════════════════════════════════════════
 local WorldHintScanner = {}
 WorldHintScanner._cache = {}
 
@@ -10292,6 +10426,8 @@ QIE.BadgeOracle = BadgeOracle
 QIE.ReplicationWatchdog = ReplicationWatchdog
 QIE.LogScraper = LogScraper
 QIE.ServerProber = ServerProber
+QIE.ServerShadowInventory = ServerShadowInventory
+QIE.ServerShadow = ServerShadowInventory
 QIE.WorldHintScanner = WorldHintScanner
 QIE.StateGateDetector = StateGateDetector
 QIE.PlayOrderExtractor = PlayOrderExtractor
@@ -23727,6 +23863,45 @@ local function buildGui()
                         if #seq.steps > MAX_STEPS then
                             push(string.format("        ...+%d more steps, see %s:%d",
                                 #seq.steps - MAX_STEPS, scriptShort, seq.line or 0))
+                        end
+                    end
+                end)
+
+                -- v20.42.11: SERVER-EXPOSED STATE INVENTORY — static scan of
+                -- ReplicatedStorage + Workspace for ValueBase instances +
+                -- Attributes whose names match quest/badge/stage/progress/
+                -- secret/unlock/complete tokens. These are the server's
+                -- client-visible "shadows" — knowing what to watch during play.
+                pcall(function()
+                    local ssi = QIE and (QIE.ServerShadowInventory or QIE.ServerShadow)
+                    if not ssi then return end
+                    local result, skip = ssi.scan({
+                        cap = 3000, budgetSec = 1.5, maxValues = 24, maxAttrs = 24,
+                    })
+                    if skip == "lite-mode skipped" then
+                        push("🪞 SERVER-EXPOSED STATE INVENTORY — skipped (LITE mode)")
+                        return
+                    end
+                    if not result then return end
+                    local vals = result.values or {}
+                    local attrs = result.attrs or {}
+                    if #vals == 0 and #attrs == 0 then return end
+                    push(string.format("🪞 SERVER-EXPOSED STATE INVENTORY (static · %d ValueBase · %d Attribute%s · the server's client-visible shadows):",
+                        #vals, #attrs, #attrs == 1 and "" or "s"))
+                    if #vals > 0 then
+                        push("   ▶ Replicated ValueBase instances (watch for .Value changes during play):")
+                        for i, v in ipairs(vals) do
+                            local pathShort = (v.path or "?"):sub(1, 60)
+                            push(string.format("     [%d] %s:%s   %s = %s   (kw: %s)",
+                                i, v.class or "?", v.name or "?", pathShort, v.value or "?", v.keyword or "?"))
+                        end
+                    end
+                    if #attrs > 0 then
+                        push("   ▶ Attributes on quest-named instances (watch for GetAttributeChangedSignal during play):")
+                        for i, a in ipairs(attrs) do
+                            local pathShort = (a.path or "?"):sub(1, 60)
+                            push(string.format("     [%d] %s:%s   %s = %s   (kw: %s)",
+                                i, pathShort, a.attrName or "?", a.instanceName or "?", a.value or "?", a.keyword or "?"))
                         end
                     end
                 end)

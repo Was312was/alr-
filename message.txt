@@ -345,6 +345,18 @@
                only: no scores, no confidence, no fire/CFrame/firetouch
                output; remote-reference resolution skipped when Hyperion /
                Byfron anti-cheat hints are present.
+    v20.43.19: Live-test bugfixes from user's v20.43.18 report: (1) clipboard/disk
+               report was truncated at 16384 chars because copy rebuilt from
+               detailText.Text (Roblox TextLabel.Text cap); full report is now
+               stored in Lua memory (lastFullReport + badge id) in finish() and the
+               COPY handler writes/uses that full text for clipboard + fulllog files
+               (display label stays capped separately). (2) CHAT COMMAND / LITERAL
+               PROMPT EXTRACTOR no longer mislabels "Remotes"/"RemoteEvent" vars as
+               [emote] (token-based emote/dance/fart/chat detection instead of
+               substring "emote"). (3) StateGateDetector skips Roblox core
+               PlayerModule / RbxCharacterSounds / ChatScript / *.Animate scripts so
+               CustomIconActive/ActionSlot/InputName engine attributes no longer
+               flood STATE GATES INVENTORY as false quest gates.
     v20.43.18: NON-TEXT CLUE SURFACES scanner section (read-only): scans
                Workspace BaseParts, Decals and Textures for digit/number/symbol/
                icon/glyph/plaque/color/shape/icon token names and clue-like
@@ -570,7 +582,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.43.18"
+local ANALYZER_VERSION = "v20.43.19"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -4618,7 +4630,16 @@ function StateGateDetector.scan(scripts, opts)
         local src = _readScriptSource(s)
         if src and #src > 20 then
             local path = s:GetFullName()
-            for pos, obj, method, name in src:gmatch('()([%a_][%w_%.]*):(%a+Attribute)%s*%(%s*["\']([%w_%-]+)["\']') do
+            -- v20.43.19: skip Roblox core PlayerModule/RbxCharacterSounds/Animate
+            -- scripts; their CustomIconActive/ActionSlot/InputName attributes are
+            -- engine noise, not quest gates (user report showed 7 such false gates).
+            local pathLow = string.lower(tostring(path or ""))
+            local coreNoise = pathLow:find("starterplayer.playermodule", 1, true) ~= nil
+                or pathLow:find(".playermodule.", 1, true) ~= nil
+                or pathLow:find("rbxcharactersounds", 1, true) ~= nil
+                or pathLow:find("playerscripts.chatscript", 1, true) ~= nil
+                or pathLow:match("%.animate$") ~= nil
+            for pos, obj, method, name in (not coreNoise) and src:gmatch('()([%a_][%w_%.]*):(%a+Attribute)%s*%(%s*["\']([%w_%-]+)["\']') or function() return nil end do
                 if (os.clock() - t0) > budget or #gates >= maxGates then break end
                 if method == "GetAttribute" or method == "HasAttribute" then
                     local key = path .. ":" .. pos
@@ -12408,10 +12429,16 @@ do
                                 kwName = kwName or kw
                             end
                         end
-                        local isEmoteLine = llow:find("emote", 1, true) ~= nil
-                            or llow:find("dance", 1, true) ~= nil
-                            or llow:find("fart", 1, true) ~= nil
-                            or llow:find("chat", 1, true) ~= nil
+                        -- v20.43.19: token-based emote detection (plain "emote"
+                        -- substring falsely matched Remotes/RemoteEvent lines)
+                        local isEmoteLine = false
+                        for w in llow:gmatch("%a+") do
+                            if w == "emote" or w == "emotes" or w == "emoteanim"
+                               or w == "dance" or w == "fart" or w == "chat" or w == "chatted" then
+                                isEmoteLine = true
+                                break
+                            end
+                        end
                         for lit in line:gmatch('"([^"\n]+)"') do
                             if not hcpLitNoiseString(lit, llow) then
                                 local ltrim = lit:gsub("^%s+", ""):gsub("%s+$", "")
@@ -16452,6 +16479,8 @@ local function buildGui()
 
     local allBadges = {}
     local selected
+    local lastFullReport = nil      -- v20.43.19: uncapped report text (TextLabel caps at 16384)
+    local lastFullReportId = nil
     local cachedScripts
     local analysisRunning = false
     local cancelFlag = false
@@ -24504,6 +24533,10 @@ local function buildGui()
                 _phaseTrace("cancelled")
             elseif type(text) == "string" and #text > 200 then
                 _phaseTrace("done")
+                -- v20.43.19: keep full report in Lua memory; Roblox TextLabel.Text
+                -- is capped at 16384 chars, which previously truncated copy/disk.
+                lastFullReport = text
+                lastFullReportId = b and b.id or nil
             end
             detailText.Text = text or detailText.Text
             analysisRunning = false
@@ -27604,7 +27637,13 @@ local function buildGui()
             end
         end
 
-        local full = table.concat(out, "\n")
+        -- v20.43.19: prefer the full in-memory report (TextLabel truncates at 16384)
+        local full
+        if lastFullReport ~= nil and (not selected or lastFullReportId == selected.id) then
+            full = lastFullReport
+        else
+            full = table.concat(out, "\n")
+        end
         local copied = false
         local clipboardCap = 150000
         local clipText = full

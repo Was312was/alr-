@@ -547,6 +547,17 @@
                can produce multiple replicated effects); header prints total
                pair count. Per Qwen: ordering is the primary filter, time
                window is a loose upper bound (jitter-tolerant).
+    v20.42.9: PlayOrderExtractor._isAssetNoise tightening (DeepSeek review
+               of v20.42.8). (1) Dropped the all-digit >=8 chars rule — in
+               PlayOrder context pure-numeric literals ("12345678", "5", "42")
+               are LEGITIMATE puzzle codes/passwords/room numbers, not asset
+               IDs (real Roblox assets are always rbxassetid:// prefixed).
+               The v20.42.8 rule was silently dropping numeric answers.
+               (2) Extended extension list with mesh/texture/font/data URLs
+               that previously slipped through: .mp4, .webm, .glb, .fbx,
+               .gltf, .ttf, .otf, .svg, .json, .csv. URL prefix rejection
+               (rbxassetid://, http://, etc.) still handles real asset
+               references regardless of extension.
     v20.42.8: PlayOrderExtractor._literalAfter rejects asset/URL/numeric
                noise literals (OpenCode review note b of v20.42.6). New
                _isAssetNoise helper filters: rbxassetid://, rbxasset://,
@@ -646,7 +657,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.43.20"
+local ANALYZER_VERSION = "v20.42.9"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -4801,10 +4812,16 @@ function PlayOrderExtractor._lineAt(src, pos)
     return (n or 0) + 1
 end
 
--- v20.42.8 (OpenCode review note b of v20.42.6): reject asset / URL / numeric
--- noise literals that happen to sit after a `then`. These would otherwise be
+-- v20.42.8 (OpenCode review note b of v20.42.6): reject asset / URL noise
+-- literals that happen to sit after a `then`. These would otherwise be
 -- reported as "dialog text" e.g. Dialog("rbxassetid://12345") or sound
 -- preload paths, polluting the ordered sequence output.
+-- v20.42.9 (DeepSeek review): dropped pure-digit length rule — in PlayOrder
+-- context pure-numeric literals like "12345678" or "5" are LEGIT puzzle
+-- codes / passwords / room numbers (never bare-digit asset IDs, which are
+-- always rbxassetid:// prefixed). Also extended extension list to cover
+-- mesh/texture/font/data URLs that previously slipped through: mp4, webm,
+-- glb, fbx, gltf, ttf, otf, svg, json, csv.
 function PlayOrderExtractor._isAssetNoise(lit)
     if not lit or #lit < 2 then return true end
     local lc = lit:lower()
@@ -4817,10 +4834,13 @@ function PlayOrderExtractor._isAssetNoise(lit)
         or lc:sub(1, 4) == "www." then
         return true
     end
-    if lit:match("^%d+$") and #lit >= 8 then return true end
     if lc:match("%.wav$") or lc:match("%.mp3$") or lc:match("%.ogg$")
         or lc:match("%.png$") or lc:match("%.jpg$") or lc:match("%.jpeg$")
-        or lc:match("%.rbxm$") or lc:match("%.rbxl$") or lc:match("%.rbxlx$") then
+        or lc:match("%.rbxm$") or lc:match("%.rbxl$") or lc:match("%.rbxlx$")
+        or lc:match("%.mp4$") or lc:match("%.webm$")
+        or lc:match("%.glb$") or lc:match("%.fbx$") or lc:match("%.gltf$")
+        or lc:match("%.ttf$") or lc:match("%.otf$") or lc:match("%.svg$")
+        or lc:match("%.json$") or lc:match("%.csv$") then
         return true
     end
     return false

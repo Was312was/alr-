@@ -345,6 +345,11 @@
                only: no scores, no confidence, no fire/CFrame/firetouch
                output; remote-reference resolution skipped when Hyperion /
                Byfron anti-cheat hints are present.
+    v20.43.29: DeepSeek strong-noun override narrowed to code-like nouns only:
+               password/passcode/pin/code/cipher override dimension skip tokens
+               (passcodeDistance/pinRange/cipherDistance kept); location nouns
+               vault/safe/locker no longer override, so vaultDistance/safeWidth
+               stay rejected.
     v20.43.28: DeepSeek word-boundary fix on num-assign filter: camelCase/
                snake_case/digit tokenizer (hcpSplitVarTokens) used for whitelist
                and skip-list matching; skip tokens must match whole words (no
@@ -749,7 +754,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.43.28"
+local ANALYZER_VERSION = "v20.43.29"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -13118,7 +13123,12 @@ do
     -- strong input nouns (password/passcode/keypad) win over a dimension word
     -- such as passcodeDistance, while secretCooldown/codedCooldown/dialMax are
     -- rejected via their whole skip token.
-    local _HCP_NUM_STRONG_KW = { password = true, passcode = true, keypad = true }
+    -- v20.43.29 (DeepSeek): only code-like nouns override dimension tokens;
+    -- location nouns (vault/safe/locker) do not, so vaultDistance/DialWidth are
+    -- rejected while passcodeDistance/pinRange/cipherDistance stay.
+    local _HCP_NUM_STRONG_KW = {
+        password = true, passcode = true, pin = true, code = true, cipher = true,
+    }
     local function hcpSplitVarTokens(s)
         local tokens, cur = {}, {}
         local prevLower = false

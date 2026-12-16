@@ -345,6 +345,17 @@
                only: no scores, no confidence, no fire/CFrame/firetouch
                output; remote-reference resolution skipped when Hyperion /
                Byfron anti-cheat hints are present.
+    v20.43.26: Qwen robust-config gap: general literal prompt scanner now also
+               catches bare UNQUOTED integer assignments when the target variable
+               name matches an input/code keyword (code/pin/password/passcode/
+               keypad/answer/unlock/prompt/terminal/secret/riddle/vault/locker/
+               cipher/combination/sequence/dial/safe/door/comb/pass/digit/number/
+               solution) and is not HUD-like (count/counter/hud/score/timer/time/
+               fps/ping/coin/cash/health/ammo/stamina/frame/passive); 2-10 digits;
+               reported under kind [num-assign] with path/line/context. Catches
+               static configs like `local vaultCode = 1234`. Runs even on lines
+               with no quoted strings; comments already stripped, string contents
+               excluded from variable matching. Read-only.
     v20.43.25: Qwen edge-case fix on literal extractor keyword context: blank out
                string-literal contents (quote-aware blankStringContents) for
                keyword/emote detection inside hcpBuildLiteralPromptLines, so
@@ -707,7 +718,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.43.25"
+local ANALYZER_VERSION = "v20.43.26"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -12934,6 +12945,18 @@ do
         "vault", "locker", "cipher", "combination", "sequence", "dial",
         "safe", "door", "comb", "pass",
     }
+    -- v20.43.26 (Qwen): bare unquoted integer assignments to variables whose
+    -- names indicate an input/code surface (e.g. local vaultCode = 1234).
+    local _HCP_NUM_ASSIGN_KW = {
+        "code", "pin", "password", "passcode", "keypad", "answer", "unlock",
+        "prompt", "terminal", "secret", "riddle", "vault", "locker", "cipher",
+        "combination", "sequence", "dial", "safe", "door", "comb", "pass",
+        "digit", "number", "solution",
+    }
+    local _HCP_NUM_ASSIGN_SKIP = {
+        "count", "counter", "hud", "score", "timer", "time", "fps", "ping",
+        "coin", "cash", "health", "ammo", "stamina", "frame", "passive",
+    }
     local _HCP_LIT_SKIP = {
         password = true, passcode = true, prompt = true, terminal = true,
         input = true, code = true, answer = true, text = true, name = true,
@@ -13071,7 +13094,8 @@ do
                     -- detecting hint keywords and literals, so `local x = 5678
                     -- -- enter code` doesn't borrow the comment's keyword.
                     local codeOnly = stripLuaLineComment(line)
-                    local kwLow = blankStringContents(codeOnly):lower()
+                    local codeNoStr = blankStringContents(codeOnly)
+                    local kwLow = codeNoStr:lower()
                     local llow = kwLow
                     local hasLit = codeOnly:find('"', 1, true) or codeOnly:find("'", 1, true)
                     if hasLit and #codeOnly <= 1200 then
@@ -13130,6 +13154,28 @@ do
                                         local sc = 4 + math.min(5, kwHits) + (hasSpace and 2 or 0) + (isNumericCode and 1 or 0)
                                         addCand("literal", ltrim, sc, path, lineNo, line)
                                     end
+                                end
+                            end
+                        end
+                    end
+                    -- v20.43.26 (Qwen): bare unquoted integer assignments to
+                    -- code/vault/safe/PIN-like variables (e.g. local vaultCode = 1234).
+                    if #codeOnly <= 1200 then
+                        for var, numStr in codeNoStr:gmatch("([%a_][%w_%.]*)%s*=%s*(%d+)") do
+                            local vshort = var:match("([%a_][%w_]*)$") or var
+                            local vl = vshort:lower()
+                            if #numStr >= 2 and #numStr <= 10 then
+                                local isNumVar, isHudVar = false, false
+                                for _, kw in ipairs(_HCP_NUM_ASSIGN_KW) do
+                                    if vl:find(kw, 1, true) then isNumVar = true; break end
+                                end
+                                if isNumVar then
+                                    for _, sk in ipairs(_HCP_NUM_ASSIGN_SKIP) do
+                                        if vl:find(sk, 1, true) then isHudVar = true; break end
+                                    end
+                                end
+                                if isNumVar and not isHudVar then
+                                    addCand("num-assign", numStr, 9, path, lineNo, line)
                                 end
                             end
                         end

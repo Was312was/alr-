@@ -345,6 +345,13 @@
                only: no scores, no confidence, no fire/CFrame/firetouch
                output; remote-reference resolution skipped when Hyperion /
                Byfron anti-cheat hints are present.
+    v20.43.22: Qwen edge-case fix on v20.43.21 literal extractor: strip Lua line
+               comments (quote-aware "--" scan) before keyword detection and
+               literal extraction, so `local x = 5678 -- enter code` no longer
+               borrows a keyword from the comment and comments containing quoted
+               text are ignored; context line kept raw. Pure decimal code range
+               widened to 2-10 digits per Qwen (RHS/Pressure codes) while
+               decimals/1-digit/11+ digit values stay filtered.
     v20.43.21: DeepSeek general-literal numeric nuance: CHAT COMMAND / LITERAL
                PROMPT EXTRACTOR now accepts pure integer literals of 2-8 digits
                (e.g. "42", "4821") when the source line mentions prompt/code/pin/
@@ -664,7 +671,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.43.21"
+local ANALYZER_VERSION = "v20.43.22"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -12775,13 +12782,14 @@ do
     local function hcpLitNoiseString(s, llow)
         if s:find("http", 1, true) or s:find("rbxasset", 1, true) or s:find("://", 1, true) then return true end
         if s:find("^%s*$") then return true end
-        -- v20.43.21 (DeepSeek nuance): allow pure integer codes 2-8 digits when
-        -- the line mentions a prompt/code/keypad/password/terminal keyword;
-        -- decimals/commas and 1-digit/9+ digit numbers stay filtered.
+        -- v20.43.21 (DeepSeek nuance): allow pure integer codes when the line
+        -- mentions a prompt/code/keypad/password/terminal keyword; decimals/
+        -- commas and 1-digit/11+ digit numbers stay filtered (v20.43.22: 2-10
+        -- digits per Qwen decimal-code note).
         if s:match("^[%d%.,%s%-]+$") then
             if s:find("[%.,]") then return true end
             local digits = s:gsub("%D", "")
-            if #digits < 2 or #digits > 8 then return true end
+            if #digits < 2 or #digits > 10 then return true end
             if not (llow:find("code", 1, true) or llow:find("pin", 1, true)
                 or llow:find("password", 1, true) or llow:find("passcode", 1, true)
                 or llow:find("keypad", 1, true) or llow:find("answer", 1, true)
@@ -12797,6 +12805,24 @@ do
         if s:find("^Animation") or llow:find("animationid", 1, true) then return true end
         if _HCP_LIT_SKIP[s:lower()] then return true end
         return false
+    end
+    local function stripLuaLineComment(s)
+        local i, n = 1, #s
+        local q = nil
+        while i <= n do
+            local ch = s:sub(i, i)
+            if q then
+                if ch == "\\" then i = i + 1
+                elseif ch == q then q = nil end
+            else
+                if ch == '"' or ch == "'" then q = ch
+                elseif ch == "-" and s:sub(i + 1, i + 1) == "-" then
+                    return s:sub(1, i - 1)
+                end
+            end
+            i = i + 1
+        end
+        return s
     end
     local function hcpBuildLiteralPromptLines(opts)
         opts = opts or {}
@@ -12838,9 +12864,13 @@ do
                     local nl = src:find("\n", pos, true)
                     local line = nl and src:sub(pos, nl - 1) or src:sub(pos)
                     pos = nl and (nl + 1) or (#src + 1)
-                    local llow = line:lower()
-                    local hasLit = line:find('"', 1, true) or line:find("'", 1, true)
-                    if hasLit and #line <= 1200 then
+                    -- v20.43.22 (Qwen edge case): ignore Lua line comments when
+                    -- detecting hint keywords and literals, so `local x = 5678
+                    -- -- enter code` doesn't borrow the comment's keyword.
+                    local codeOnly = stripLuaLineComment(line)
+                    local llow = codeOnly:lower()
+                    local hasLit = codeOnly:find('"', 1, true) or codeOnly:find("'", 1, true)
+                    if hasLit and #codeOnly <= 1200 then
                         local kwHits = 0
                         local kwName = nil
                         for _, kw in ipairs(_HCP_LIT_KW) do
@@ -12859,7 +12889,7 @@ do
                                 break
                             end
                         end
-                        for lit in line:gmatch('"([^"\n]+)"') do
+                        for lit in codeOnly:gmatch('"([^"\n]+)"') do
                             if not hcpLitNoiseString(lit, llow) then
                                 local ltrim = lit:gsub("^%s+", ""):gsub("%s+$", "")
                                 if ltrim:match("^/%a+") or ltrim:match("^/e%s") or ltrim:match("^/emote") then
@@ -12879,7 +12909,7 @@ do
                                 end
                             end
                         end
-                        for lit in line:gmatch("'([^'\n]+)'") do
+                        for lit in codeOnly:gmatch("'([^'\n]+)'") do
                             if not hcpLitNoiseString(lit, llow) then
                                 local ltrim = lit:gsub("^%s+", ""):gsub("%s+$", "")
                                 if ltrim:match("^/%a+") or ltrim:match("^/e%s") or ltrim:match("^/emote") then

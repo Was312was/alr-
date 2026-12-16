@@ -345,6 +345,13 @@
                only: no scores, no confidence, no fire/CFrame/firetouch
                output; remote-reference resolution skipped when Hyperion /
                Byfron anti-cheat hints are present.
+    v20.43.21: DeepSeek general-literal numeric nuance: CHAT COMMAND / LITERAL
+               PROMPT EXTRACTOR now accepts pure integer literals of 2-8 digits
+               (e.g. "42", "4821") when the source line mentions prompt/code/pin/
+               password/passcode/keypad/answer/enter/input/type/unlock/terminal/
+               search/secret/riddle (scored +1); decimals/commas, 1-digit values
+               and 9+ digit IDs remain filtered. Prevents UI counter pollution
+               while keeping keypad/passcode codes in the general literal path.
     v20.43.20: NON-TEXT CLUE SURFACES scanner expanded (cycle-5 gap): token set
                now includes quest collectibles/puzzle surfaces (piece/fragment/
                relic/clover/battery/orb/gear/key/token/shard/crystal/artifact/
@@ -657,7 +664,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.42.9"
+local ANALYZER_VERSION = "v20.43.21"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -12768,7 +12775,24 @@ do
     local function hcpLitNoiseString(s, llow)
         if s:find("http", 1, true) or s:find("rbxasset", 1, true) or s:find("://", 1, true) then return true end
         if s:find("^%s*$") then return true end
-        if s:match("^[%d%.,%s%-]+$") then return true end
+        -- v20.43.21 (DeepSeek nuance): allow pure integer codes 2-8 digits when
+        -- the line mentions a prompt/code/keypad/password/terminal keyword;
+        -- decimals/commas and 1-digit/9+ digit numbers stay filtered.
+        if s:match("^[%d%.,%s%-]+$") then
+            if s:find("[%.,]") then return true end
+            local digits = s:gsub("%D", "")
+            if #digits < 2 or #digits > 8 then return true end
+            if not (llow:find("code", 1, true) or llow:find("pin", 1, true)
+                or llow:find("password", 1, true) or llow:find("passcode", 1, true)
+                or llow:find("keypad", 1, true) or llow:find("answer", 1, true)
+                or llow:find("enter", 1, true) or llow:find("input", 1, true)
+                or llow:find("type", 1, true) or llow:find("unlock", 1, true)
+                or llow:find("prompt", 1, true) or llow:find("terminal", 1, true)
+                or llow:find("search", 1, true) or llow:find("secret", 1, true)
+                or llow:find("riddle", 1, true)) then
+                return true
+            end
+        end
         if #s > 48 then return true end
         if s:find("^Animation") or llow:find("animationid", 1, true) then return true end
         if _HCP_LIT_SKIP[s:lower()] then return true end
@@ -12844,11 +12868,12 @@ do
                                    and not ltrim:find("rbxasset", 1, true)
                                    and not llow:find("rbxassetid", 1, true) then
                                     addCand("emote", ltrim, 8, path, lineNo, line)
-                                elseif kwHits > 0 and #ltrim >= 3 then
+                                elseif kwHits > 0 and #ltrim >= 2 then
                                     local hasSpace = ltrim:find(" ", 1, true) ~= nil
                                     local hasUpper = ltrim:find("%u") ~= nil
-                                    if hasSpace or hasUpper or #ltrim >= 5 then
-                                        local sc = 4 + math.min(5, kwHits) + (hasSpace and 2 or 0)
+                                    local isNumericCode = ltrim:match("^[%d%s%-]+$") ~= nil
+                                    if hasSpace or hasUpper or #ltrim >= 5 or isNumericCode then
+                                        local sc = 4 + math.min(5, kwHits) + (hasSpace and 2 or 0) + (isNumericCode and 1 or 0)
                                         addCand("literal", ltrim, sc, path, lineNo, line)
                                     end
                                 end
@@ -12863,11 +12888,12 @@ do
                                    and not ltrim:find("rbxasset", 1, true)
                                    and not llow:find("rbxassetid", 1, true) then
                                     addCand("emote", ltrim, 8, path, lineNo, line)
-                                elseif kwHits > 0 and #ltrim >= 3 then
+                                elseif kwHits > 0 and #ltrim >= 2 then
                                     local hasSpace = ltrim:find(" ", 1, true) ~= nil
                                     local hasUpper = ltrim:find("%u") ~= nil
-                                    if hasSpace or hasUpper or #ltrim >= 5 then
-                                        local sc = 4 + math.min(5, kwHits) + (hasSpace and 2 or 0)
+                                    local isNumericCode = ltrim:match("^[%d%s%-]+$") ~= nil
+                                    if hasSpace or hasUpper or #ltrim >= 5 or isNumericCode then
+                                        local sc = 4 + math.min(5, kwHits) + (hasSpace and 2 or 0) + (isNumericCode and 1 or 0)
                                         addCand("literal", ltrim, sc, path, lineNo, line)
                                     end
                                 end

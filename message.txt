@@ -612,6 +612,18 @@
                can produce multiple replicated effects); header prints total
                pair count. Per Qwen: ordering is the primary filter, time
                window is a loose upper bound (jitter-tolerant).
+    v20.42.12: ServerShadowInventory attribute scan now matches on attribute
+                KEY, not just instance name (OpenCode review note 1 of
+                v20.42.11; confirmed by DeepSeek as the high-impact fix).
+                v20.42.11 only collected attributes when the parent instance
+                name contained a quest token — so Model.House with Attribute
+                ("QuestStage") or Attribute("SecretFound") was invisible,
+                even though that's the most common server-exposed state
+                pattern (server sets attribute on generic container; client
+                reads it for UI/gate). Now: collect attribute if EITHER
+                the instance name OR the attribute key matches a quest
+                token. Keyword tag in report shows which source triggered
+                the match: "inst:X" / "attr:Y" / "inst:X + attr:Y".
     v20.42.11: ServerShadowInventory — Static Server-Exposed State Inventory
                 (user asked "what do we do about server-sided stuff" — can't
                 read ServerScriptService, but the server replicates partial
@@ -754,7 +766,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.43.29"
+local ANALYZER_VERSION = "v20.42.12"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -7066,19 +7078,39 @@ function ServerShadowInventory.scan(opts)
                     keyword = nameTok,
                 })
             end
-            if nameTok and #attrs < maxAttrs then
+            -- v20.42.12 (OpenCode review note 1 of v20.42.11): collect
+            -- attributes whenever EITHER the instance name OR an attribute
+            -- key matches a quest token. v20.42.11 only matched on instance
+            -- name, which missed the most common server-state pattern:
+            -- `Model.House` with `Attribute("QuestStage")` / `Attribute
+            -- ("SecretFound")`. Server often sets attributes on generically-
+            -- named containers; the attribute KEY carries the semantics.
+            if #attrs < maxAttrs then
                 local okA, atTbl = pcall(function() return n:GetAttributes() end)
                 if okA and atTbl and type(atTbl) == "table" then
                     for aName, aVal in pairs(atTbl) do
                         if #attrs >= maxAttrs then break end
-                        local okP, path = pcall(function() return n:GetFullName() end)
-                        table.insert(attrs, {
-                            instanceName = n.Name or "?",
-                            path = okP and tostring(path) or "?",
-                            attrName = tostring(aName),
-                            value = ServerShadowInventory._formatValue(aVal),
-                            keyword = nameTok,
-                        })
+                        local attrLow = tostring(aName):lower()
+                        local attrTok = ServerShadowInventory._nameMatch(attrLow)
+                        local matchKw = nameTok or attrTok
+                        if matchKw then
+                            local okP, path = pcall(function() return n:GetFullName() end)
+                            local kwTag
+                            if nameTok and attrTok then
+                                kwTag = string.format("inst:%s + attr:%s", nameTok, attrTok)
+                            elseif nameTok then
+                                kwTag = "inst:" .. nameTok
+                            else
+                                kwTag = "attr:" .. attrTok
+                            end
+                            table.insert(attrs, {
+                                instanceName = n.Name or "?",
+                                path = okP and tostring(path) or "?",
+                                attrName = tostring(aName),
+                                value = ServerShadowInventory._formatValue(aVal),
+                                keyword = kwTag,
+                            })
+                        end
                     end
                 end
             end

@@ -345,6 +345,11 @@
                only: no scores, no confidence, no fire/CFrame/firetouch
                output; remote-reference resolution skipped when Hyperion /
                Byfron anti-cheat hints are present.
+    v20.43.30: DeepSeek trailing-token rule for strong-noun override: override
+               applies only when a code-like strong noun (password/passcode/pin/
+               code/cipher) is the LAST token after camel/snake/digit split
+               (vaultCode/safeCode/doorCode/passcode kept), not leading
+               (codeDistance/codeWidth/codeLength/passcodeDistance rejected).
     v20.43.29: DeepSeek strong-noun override narrowed to code-like nouns only:
                password/passcode/pin/code/cipher override dimension skip tokens
                (passcodeDistance/pinRange/cipherDistance kept); location nouns
@@ -766,7 +771,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.42.12"
+local ANALYZER_VERSION = "v20.43.30"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -13397,14 +13402,19 @@ do
                                 local tokens = hcpSplitVarTokens(vshort)
                                 local singleTok = (#tokens == 1)
                                 local isNumVar, isHudVar, isStrong = false, false, false
-                                for _, tok in ipairs(tokens) do
+                                local nToks = #tokens
+                                for ti, tok in ipairs(tokens) do
                                     for _, kw in ipairs(_HCP_NUM_ASSIGN_KW) do
                                         if tok == kw or (singleTok and tok:find(kw, 1, true)) then
                                             isNumVar = true
                                             break
                                         end
                                     end
-                                    if _HCP_NUM_STRONG_KW[tok] then isStrong = true end
+                                    -- v20.43.30 (DeepSeek): strong override only when the
+                                    -- code-like noun is the TRAILING token (vaultCode,
+                                    -- safeCode, doorCode, passcode) — not leading
+                                    -- (codeDistance/codeWidth/passcodeDistance).
+                                    if ti == nToks and _HCP_NUM_STRONG_KW[tok] then isStrong = true end
                                     for _, sk in ipairs(_HCP_NUM_ASSIGN_SKIP) do
                                         if tok == sk or (singleTok and tok:find(sk, 1, true)) then
                                             isHudVar = true

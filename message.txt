@@ -345,6 +345,13 @@
                only: no scores, no confidence, no fire/CFrame/firetouch
                output; remote-reference resolution skipped when Hyperion /
                Byfron anti-cheat hints are present.
+    v20.43.27: DeepSeek precision fix on v20.43.26 num-assign filter: removed
+               bare "number" from _HCP_NUM_ASSIGN_KW (phoneNumber/errorNumber/
+               questionNumber no longer match; codeNumber/safeNumber still match
+               via code/safe), extended _HCP_NUM_ASSIGN_SKIP with max/min/index/
+               size/width/height/length/level/amount/total/threshold/limit/offset/
+               delay/interval/speed/rate/radius/range/distance/duration/cooldown
+               so passLevel/dialMax/combIndex/doorCount/UI dims are rejected.
     v20.43.26: Qwen robust-config gap: general literal prompt scanner now also
                catches bare UNQUOTED integer assignments when the target variable
                name matches an input/code keyword (code/pin/password/passcode/
@@ -718,7 +725,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.43.26"
+local ANALYZER_VERSION = "v20.43.27"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -12951,11 +12958,18 @@ do
         "code", "pin", "password", "passcode", "keypad", "answer", "unlock",
         "prompt", "terminal", "secret", "riddle", "vault", "locker", "cipher",
         "combination", "sequence", "dial", "safe", "door", "comb", "pass",
-        "digit", "number", "solution",
+        "digit", "solution",
     }
+    -- v20.43.27 (DeepSeek): block UI/config numeric fields so passLevel/dialMax/
+    -- combIndex/doorCount/size/etc. are not mistaken for codes; bare "number"
+    -- is dropped from the whitelist (word only matches via codeNumber/safeNumber
+    -- paired with code/safe/pin etc.).
     local _HCP_NUM_ASSIGN_SKIP = {
         "count", "counter", "hud", "score", "timer", "time", "fps", "ping",
         "coin", "cash", "health", "ammo", "stamina", "frame", "passive",
+        "max", "min", "index", "size", "width", "height", "length", "level",
+        "amount", "total", "threshold", "limit", "offset", "delay", "interval",
+        "speed", "rate", "radius", "range", "distance", "duration", "cooldown",
     }
     local _HCP_LIT_SKIP = {
         password = true, passcode = true, prompt = true, terminal = true,

@@ -345,6 +345,15 @@
                only: no scores, no confidence, no fire/CFrame/firetouch
                output; remote-reference resolution skipped when Hyperion /
                Byfron anti-cheat hints are present.
+    v20.43.23: DeepSeek keyword whitelist expansion for the general literal/numeric
+               extractor: added vault, locker, cipher, combination, sequence, dial,
+               safe, door, comb, pass (both _HCP_LIT_KW for literal phrases and
+               numeric-code whitelist) so vaultCode/safeNumber/combination lock
+               lines aren't filtered as HUD noise; matching keywords added to
+               _HCP_LIT_SKIP so literal "Safe"/"Door" labels don't pollute output.
+               Comment clarifies general filter stays separate from PlayOrder
+               _isAssetNoise (intentional asymmetry). Pure-digit path still
+               requires an input keyword + 2-10 digits.
     v20.43.22: Qwen edge-case fix on v20.43.21 literal extractor: strip Lua line
                comments (quote-aware "--" scan) before keyword detection and
                literal extraction, so `local x = 5678 -- enter code` no longer
@@ -671,7 +680,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.43.22"
+local ANALYZER_VERSION = "v20.43.23"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -12770,6 +12779,9 @@ do
         "prompt", "terminal", "password", "passphrase", "input", "search",
         "type", "code", "answer", "enter", "unlock", "keypad", "guess",
         "phrase", "riddle", "emote", "chat", "say", "command",
+        -- v20.43.23 (DeepSeek): input surfaces that commonly label codes
+        "vault", "locker", "cipher", "combination", "sequence", "dial",
+        "safe", "door", "comb", "pass",
     }
     local _HCP_LIT_SKIP = {
         password = true, passcode = true, prompt = true, terminal = true,
@@ -12778,14 +12790,20 @@ do
         button = true, keypad = true, message = true, search = true,
         emote = true, chat = true, command = true, type = true, enter = true,
         unlock = true, guess = true, phrase = true, riddle = true,
+        vault = true, locker = true, cipher = true, combination = true,
+        sequence = true, dial = true, safe = true, door = true, comb = true,
+        pass = true, pin = true,
     }
+    -- Intentionally separate from PlayOrderExtractor._isAssetNoise: PlayOrder
+    -- allows any digit-only dialogue length, while this general HCP literal path
+    -- keeps 2-10 digit codes only when a nearby input keyword is present
+    -- (don't merge the two filters).
     local function hcpLitNoiseString(s, llow)
         if s:find("http", 1, true) or s:find("rbxasset", 1, true) or s:find("://", 1, true) then return true end
         if s:find("^%s*$") then return true end
-        -- v20.43.21 (DeepSeek nuance): allow pure integer codes when the line
-        -- mentions a prompt/code/keypad/password/terminal keyword; decimals/
-        -- commas and 1-digit/11+ digit numbers stay filtered (v20.43.22: 2-10
-        -- digits per Qwen decimal-code note).
+        -- v20.43.21 (DeepSeek nuance) + v20.43.22 (Qwen decimal range): allow
+        -- pure integer codes 2-10 digits when the line mentions an input keyword;
+        -- decimals/commas, 1-digit and 11+ digit values stay filtered.
         if s:match("^[%d%.,%s%-]+$") then
             if s:find("[%.,]") then return true end
             local digits = s:gsub("%D", "")
@@ -12797,7 +12815,12 @@ do
                 or llow:find("type", 1, true) or llow:find("unlock", 1, true)
                 or llow:find("prompt", 1, true) or llow:find("terminal", 1, true)
                 or llow:find("search", 1, true) or llow:find("secret", 1, true)
-                or llow:find("riddle", 1, true)) then
+                or llow:find("riddle", 1, true) or llow:find("vault", 1, true)
+                or llow:find("locker", 1, true) or llow:find("cipher", 1, true)
+                or llow:find("combination", 1, true) or llow:find("sequence", 1, true)
+                or llow:find("dial", 1, true) or llow:find("safe", 1, true)
+                or llow:find("door", 1, true) or llow:find("comb", 1, true)
+                or llow:find("pass", 1, true)) then
                 return true
             end
         end

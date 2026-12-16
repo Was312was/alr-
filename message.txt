@@ -345,6 +345,13 @@
                only: no scores, no confidence, no fire/CFrame/firetouch
                output; remote-reference resolution skipped when Hyperion /
                Byfron anti-cheat hints are present.
+    v20.43.25: Qwen edge-case fix on literal extractor keyword context: blank out
+               string-literal contents (quote-aware blankStringContents) for
+               keyword/emote detection inside hcpBuildLiteralPromptLines, so
+               `local label = "Enter code:"; local x = "5678"` no longer borrows
+               the keyword from a UI string; identifiers/keywords outside strings
+               still count (`local code = "5678"` kept). Literal extraction still
+               reads original codeOnly strings; context line unchanged.
     v20.43.24: NON-TEXT CLUE SURFACES: for non-BasePart clue assets (ImageLabel/
                Decal/Texture), token matching now also includes parent and
                grandparent names (e.g. FlowerIcon frame containing generic
@@ -576,6 +583,20 @@
                can produce multiple replicated effects); header prints total
                pair count. Per Qwen: ordering is the primary filter, time
                window is a loose upper bound (jitter-tolerant).
+    v20.42.10: PlayOrderExtractor._scanOrderedTable now handles NESTED table
+                literals (common dialogue pattern `dialogues = { {text="A",
+                npc="X"}, {text="B"} }` that v20.42.5's single-level regex
+                silently missed because inner `{}` broke the outer match).
+                New helpers _findMatchingBrace (walks brace depth, skips
+                strings + line comments) and _splitTopLevelEntries (comma-
+                split at depth 0, respecting nested braces + quoted literals).
+                For subtable entries, prefers `text=`/`message=`/`line=`/
+                `dialog=` field over first bare literal. Preserves DeepSeek's
+                top-level named-field rejection (named-field tables don't
+                imply order). Asset-noise filter applied to every candidate
+                literal. Scan cap: 200 ident-match iterations and 20000-char
+                table body size per entry, so pathological inputs can't
+                blow the time budget.
     v20.42.9: PlayOrderExtractor._isAssetNoise tightening (DeepSeek review
                of v20.42.8). (1) Dropped the all-digit >=8 chars rule — in
                PlayOrder context pure-numeric literals ("12345678", "5", "42")
@@ -686,7 +707,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.43.24"
+local ANALYZER_VERSION = "v20.43.25"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -4940,47 +4961,171 @@ function PlayOrderExtractor._scanIfChain(src, path)
     return sequences
 end
 
+-- v20.42.10: brace matcher. Walks src from an opening `{` position and
+-- returns the matching `}` position (or nil if unmatched/EOF). Skips over
+-- string literals and -- line comments so braces inside strings/comments
+-- don't confuse the counter. Does NOT handle --[[ block comments (rare in
+-- real Luau; falling back to nil is safe — just reports no sequence).
+function PlayOrderExtractor._findMatchingBrace(src, openPos)
+    if src:sub(openPos, openPos) ~= "{" then return nil end
+    local depth = 1
+    local i = openPos + 1
+    local len = #src
+    while i <= len do
+        local c = src:sub(i, i)
+        if c == "{" then
+            depth = depth + 1
+        elseif c == "}" then
+            depth = depth - 1
+            if depth == 0 then return i end
+        elseif c == '"' or c == "'" then
+            local quote = c
+            i = i + 1
+            while i <= len do
+                local ch = src:sub(i, i)
+                if ch == "\\" then
+                    i = i + 2
+                elseif ch == quote then
+                    break
+                else
+                    i = i + 1
+                end
+            end
+        elseif c == "-" and src:sub(i, i + 1) == "--" then
+            while i <= len and src:sub(i, i) ~= "\n" do i = i + 1 end
+        end
+        i = i + 1
+    end
+    return nil
+end
+
+-- v20.42.10: split a table body at top-level commas, respecting nested
+-- braces and string literals. Used to iterate dialogue table entries
+-- when they are subtables like `{text="A", npc="X"}`.
+function PlayOrderExtractor._splitTopLevelEntries(body)
+    local entries = {}
+    local depth = 0
+    local startAt = 1
+    local len = #body
+    local i = 1
+    while i <= len do
+        local c = body:sub(i, i)
+        if c == "{" then
+            depth = depth + 1
+        elseif c == "}" then
+            if depth > 0 then depth = depth - 1 end
+        elseif c == '"' or c == "'" then
+            local quote = c
+            i = i + 1
+            while i <= len do
+                local ch = body:sub(i, i)
+                if ch == "\\" then
+                    i = i + 2
+                elseif ch == quote then
+                    break
+                else
+                    i = i + 1
+                end
+            end
+        elseif c == "," and depth == 0 then
+            table.insert(entries, body:sub(startAt, i - 1))
+            startAt = i + 1
+        end
+        i = i + 1
+    end
+    if startAt <= len then
+        table.insert(entries, body:sub(startAt, len))
+    end
+    return entries
+end
+
+-- v20.42.10: nested-table-aware scan (replaces v20.42.5 single-level regex
+-- which silently missed `dialogues = { {text="A", npc="X"}, {text="B"} }`
+-- because inner `{}` broke the outer match). Preserves DeepSeek's constraint
+-- that named-field top-level tables are rejected (they don't imply order).
 function PlayOrderExtractor._scanOrderedTable(src, path)
     local sequences = {}
-    for anchor, ident, body in src:gmatch("()([%a_][%w_]*)%s*=%s*{([^{}]*)}") do
+    local pos = 1
+    local scans = 0
+    while true do
+        if scans > 200 then break end
+        scans = scans + 1
+        local s, e, ident = src:find("([%a_][%w_]*)%s*=%s*{", pos)
+        if not s then break end
         if PlayOrderExtractor._matchIdent(ident:lower(), _POE_ORDER_IDENTS) then
-            local line = PlayOrderExtractor._lineAt(src, anchor)
-            local steps = {}
-            for k, v in body:gmatch("%[(%d+)%]%s*=%s*\"([^\"\\]+)\"") do
-                table.insert(steps, { stage = tonumber(k), text = v })
-            end
-            for k, v in body:gmatch("%[(%d+)%]%s*=%s*'([^'\\]+)'") do
-                table.insert(steps, { stage = tonumber(k), text = v })
-            end
-            if #steps == 0 then
-                if not body:find("[%a_][%w_]*%s*=") then
-                    local idx = 0
-                    for lit in body:gmatch('"([^"\\]+)"') do
-                        idx = idx + 1
-                        table.insert(steps, { stage = idx, text = lit })
-                    end
-                    if idx == 0 then
-                        for lit in body:gmatch("'([^'\\]+)'") do
-                            idx = idx + 1
-                            table.insert(steps, { stage = idx, text = lit })
+            local openPos = e
+            local closePos = PlayOrderExtractor._findMatchingBrace(src, openPos)
+            if closePos and (closePos - openPos) < 20000 then
+                local body = src:sub(openPos + 1, closePos - 1)
+                local line = PlayOrderExtractor._lineAt(src, s)
+                local entries = PlayOrderExtractor._splitTopLevelEntries(body)
+                local steps = {}
+                local implicitIdx = 0
+                local hasNamedTopLevel = false
+                for _, entry in ipairs(entries) do
+                    local e2 = entry:gsub("^%s+", ""):gsub("%s+$", "")
+                    if e2 ~= "" then
+                        local n, txt = e2:match("^%[(%d+)%]%s*=%s*\"([^\"\\]+)\"")
+                        if not n then
+                            n, txt = e2:match("^%[(%d+)%]%s*=%s*'([^'\\]+)'")
+                        end
+                        if n and txt then
+                            if not PlayOrderExtractor._isAssetNoise(txt) then
+                                table.insert(steps, { stage = tonumber(n), text = txt })
+                            end
+                        elseif e2:sub(1, 1) == "{" then
+                            -- subtable: extract first string literal inside
+                            -- Prefer `text=`/`msg=`/`line=` fields if present,
+                            -- otherwise take the first non-noise literal.
+                            local inner = e2:sub(2, -2)
+                            local lit =
+                                inner:match('[Tt]ext%s*=%s*"([^"\\]+)"')
+                                or inner:match("[Tt]ext%s*=%s*'([^'\\]+)'")
+                                or inner:match('[Mm]essage%s*=%s*"([^"\\]+)"')
+                                or inner:match("[Mm]essage%s*=%s*'([^'\\]+)'")
+                                or inner:match('[Ll]ine%s*=%s*"([^"\\]+)"')
+                                or inner:match("[Ll]ine%s*=%s*'([^'\\]+)'")
+                                or inner:match('[Dd]ialog%s*=%s*"([^"\\]+)"')
+                                or inner:match("[Dd]ialog%s*=%s*'([^'\\]+)'")
+                                or inner:match('"([^"\\]+)"')
+                                or inner:match("'([^'\\]+)'")
+                            if lit and #lit >= 2 and #lit <= 220
+                                and not PlayOrderExtractor._isAssetNoise(lit) then
+                                implicitIdx = implicitIdx + 1
+                                table.insert(steps, { stage = implicitIdx, text = lit })
+                            end
+                        else
+                            local lit = e2:match('^"([^"\\]+)"') or e2:match("^'([^'\\]+)'")
+                            if lit and #lit >= 2 and #lit <= 220
+                                and not PlayOrderExtractor._isAssetNoise(lit) then
+                                implicitIdx = implicitIdx + 1
+                                table.insert(steps, { stage = implicitIdx, text = lit })
+                            elseif e2:match("^[%a_][%w_]*%s*=") then
+                                hasNamedTopLevel = true
+                                break
+                            end
                         end
                     end
                 end
+                if not hasNamedTopLevel and #steps >= 2 then
+                    table.sort(steps, function(a, b) return (a.stage or 0) < (b.stage or 0) end)
+                    table.insert(sequences, {
+                        kind = "ordered-table",
+                        anchorVar = nil,  -- v20.42.6 (OpenCode finding 2): table
+                                          -- var name is NOT a branch stage
+                                          -- binding; order is unverified.
+                        tableName = ident,
+                        path = path,
+                        line = line,
+                        steps = steps,
+                    })
+                end
+                pos = closePos + 1
+            else
+                pos = e + 1
             end
-            if #steps >= 2 then
-                table.sort(steps, function(a, b) return (a.stage or 0) < (b.stage or 0) end)
-                table.insert(sequences, {
-                    kind = "ordered-table",
-                    anchorVar = nil,  -- v20.42.6 (OpenCode finding 2): table var
-                                      -- name is NOT a branch stage binding; order
-                                      -- is unverified. Expose table name via
-                                      -- separate tableName field instead.
-                    tableName = ident,
-                    path = path,
-                    line = line,
-                    steps = steps,
-                })
-            end
+        else
+            pos = e + 1
         end
     end
     return sequences
@@ -12853,6 +12998,35 @@ do
         end
         return s
     end
+    -- v20.43.25 (Qwen edge case): blank out string-literal contents for keyword
+    -- detection only, so `local label = "Enter code:"; local x = "5678"` doesn't
+    -- borrow the keyword from the UI string, while `local code = "5678"` still
+    -- keeps its identifier keyword.
+    local function blankStringContents(s)
+        local out = {}
+        local i, n = 1, #s
+        local q = nil
+        while i <= n do
+            local ch = s:sub(i, i)
+            if q then
+                if ch == "\\" then
+                    i = i + 1
+                elseif ch == q then
+                    q = nil
+                    out[#out + 1] = ch
+                end
+            else
+                if ch == '"' or ch == "'" then
+                    q = ch
+                    out[#out + 1] = ch
+                else
+                    out[#out + 1] = ch
+                end
+            end
+            i = i + 1
+        end
+        return table.concat(out)
+    end
     local function hcpBuildLiteralPromptLines(opts)
         opts = opts or {}
         local out = {}
@@ -12897,13 +13071,14 @@ do
                     -- detecting hint keywords and literals, so `local x = 5678
                     -- -- enter code` doesn't borrow the comment's keyword.
                     local codeOnly = stripLuaLineComment(line)
-                    local llow = codeOnly:lower()
+                    local kwLow = blankStringContents(codeOnly):lower()
+                    local llow = kwLow
                     local hasLit = codeOnly:find('"', 1, true) or codeOnly:find("'", 1, true)
                     if hasLit and #codeOnly <= 1200 then
                         local kwHits = 0
                         local kwName = nil
                         for _, kw in ipairs(_HCP_LIT_KW) do
-                            if llow:find(kw, 1, true) then
+                            if kwLow:find(kw, 1, true) then
                                 kwHits = kwHits + 1
                                 kwName = kwName or kw
                             end
@@ -12911,7 +13086,7 @@ do
                         -- v20.43.19: token-based emote detection (plain "emote"
                         -- substring falsely matched Remotes/RemoteEvent lines)
                         local isEmoteLine = false
-                        for w in llow:gmatch("%a+") do
+                        for w in kwLow:gmatch("%a+") do
                             if w == "emote" or w == "emotes" or w == "emoteanim"
                                or w == "dance" or w == "fart" or w == "chat" or w == "chatted" then
                                 isEmoteLine = true

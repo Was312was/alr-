@@ -345,6 +345,18 @@
                only: no scores, no confidence, no fire/CFrame/firetouch
                output; remote-reference resolution skipped when Hyperion /
                Byfron anti-cheat hints are present.
+    v20.43.20: NON-TEXT CLUE SURFACES scanner expanded (cycle-5 gap): token set
+               now includes quest collectibles/puzzle surfaces (piece/fragment/
+               relic/clover/battery/orb/gear/key/token/shard/crystal/artifact/
+               collectible/pickup/item/chest/egg/scroll/book/lantern/candle/
+               statue/painting/doll/plush/crown/trophy/carrot/smoothie/mannequin/
+               bottle/floppy/radio/camera/photo/pizza/calculator/blacklight/mound/
+               vent/card/screwdriver/altar/pedestal/portal/hatch/lever/switch/
+               keypad/button/dig/digsite/cluebox) and clue-like attributes
+               (item/piece/fragment/relic/key/icon/glyph). Also scans ImageLabel
+               instances (e.g. icon labels under BillboardGui/SurfaceGui) with
+               position resolved via nearest BasePart ancestor. Same 1.0s budget,
+               cap 70 records / top 18 shown, token tally; observation only.
     v20.43.19: Live-test bugfixes from user's v20.43.18 report: (1) clipboard/disk
                report was truncated at 16384 chars because copy rebuilt from
                detailText.Text (Roblox TextLabel.Text cap); full report is now
@@ -535,6 +547,23 @@
                can produce multiple replicated effects); header prints total
                pair count. Per Qwen: ordering is the primary filter, time
                window is a loose upper bound (jitter-tolerant).
+    v20.42.8: PlayOrderExtractor._literalAfter rejects asset/URL/numeric
+               noise literals (OpenCode review note b of v20.42.6). New
+               _isAssetNoise helper filters: rbxassetid://, rbxasset://,
+               rbxthumb://, http(s)://, www.* prefixes; all-digit strings
+               >=8 chars (asset-ID-like); common file extensions (.wav,
+               .mp3, .ogg, .png, .jpg, .jpeg, .rbxm, .rbxl, .rbxlx).
+               _literalAfter now scans up to 4 literals in the lookahead
+               window, skipping noise, returning the first real content
+               string. Prevents "Dialog(rbxassetid://12345)" preload calls
+               from polluting the ordered sequence output.
+    v20.42.7: PlayOrderExtractor report block no longer gates workspace NPC
+               scan behind non-empty cachedScripts (OpenCode review note a of
+               v20.42.6). Sparse places with no client scripts can still have
+               Humanoid.Dialog / ProximityPrompt / BillboardGui surfaces; now
+               scanWorkspaceNPCs always runs independently of the script path.
+               LITE-mode skip notice now only prints if the script path was
+               actually skipped AND no workspace sequences were produced.
     v20.42.6: PlayOrderExtractor bugfixes (OpenCode review of v20.42.5).
                (1) Added legacy NPC workspace surface scrape via new
                scanWorkspaceNPCs(opts): walks workspace for Humanoid
@@ -617,7 +646,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.42.6"
+local ANALYZER_VERSION = "v20.43.20"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -4772,10 +4801,48 @@ function PlayOrderExtractor._lineAt(src, pos)
     return (n or 0) + 1
 end
 
+-- v20.42.8 (OpenCode review note b of v20.42.6): reject asset / URL / numeric
+-- noise literals that happen to sit after a `then`. These would otherwise be
+-- reported as "dialog text" e.g. Dialog("rbxassetid://12345") or sound
+-- preload paths, polluting the ordered sequence output.
+function PlayOrderExtractor._isAssetNoise(lit)
+    if not lit or #lit < 2 then return true end
+    local lc = lit:lower()
+    if lc:sub(1, 11) == "rbxassetid:"
+        or lc:sub(1, 9) == "rbxasset:"
+        or lc:sub(1, 9) == "rbxthumb:"
+        or lc:sub(1, 10) == "rbxhttp://"
+        or lc:sub(1, 7) == "http://"
+        or lc:sub(1, 8) == "https://"
+        or lc:sub(1, 4) == "www." then
+        return true
+    end
+    if lit:match("^%d+$") and #lit >= 8 then return true end
+    if lc:match("%.wav$") or lc:match("%.mp3$") or lc:match("%.ogg$")
+        or lc:match("%.png$") or lc:match("%.jpg$") or lc:match("%.jpeg$")
+        or lc:match("%.rbxm$") or lc:match("%.rbxl$") or lc:match("%.rbxlx$") then
+        return true
+    end
+    return false
+end
+
 function PlayOrderExtractor._literalAfter(src, pos, lookahead)
     local frag = src:sub(pos, pos + (lookahead or 400))
-    local lit = frag:match('"([^"\\]+)"') or frag:match("'([^'\\]+)'")
-    if lit and #lit >= 2 and #lit <= 220 then return lit end
+    -- Try up to 4 literals in case the first is asset noise.
+    local tried = 0
+    local searchFrom = 1
+    while tried < 4 do
+        local qs, qe, lit = frag:find('"([^"\\]+)"', searchFrom)
+        if not qs then
+            qs, qe, lit = frag:find("'([^'\\]+)'", searchFrom)
+        end
+        if not qs then break end
+        if lit and #lit >= 2 and #lit <= 220 and not PlayOrderExtractor._isAssetNoise(lit) then
+            return lit
+        end
+        searchFrom = qe + 1
+        tried = tried + 1
+    end
     return nil
 end
 
@@ -13294,10 +13361,27 @@ do
         pink = true, cyan = true, white = true, black = true, color = true,
         colour = true, shape = true, tile = true, code = true, order = true,
         sign = true, note = true,
+        -- v20.43.20: quest collectible / puzzle-surface words
+        piece = true, pieces = true, fragment = true, fragments = true,
+        relic = true, relics = true, clover = true, clovers = true,
+        battery = true, batteries = true, orb = true, gear = true, gears = true,
+        key = true, keys = true, token = true, tokens = true, shard = true,
+        shards = true, crystal = true, crystals = true, artifact = true,
+        collectible = true, pickup = true, item = true, chest = true,
+        egg = true, scroll = true, book = true, lantern = true, candle = true,
+        statue = true, painting = true, doll = true, plush = true,
+        crown = true, trophy = true, carrot = true, smoothie = true,
+        mannequin = true, bottle = true, floppy = true, radio = true,
+        camera = true, photo = true, pizza = true, calculator = true,
+        blacklight = true, mound = true, vent = true, card = true,
+        screwdriver = true, altar = true, pedestal = true, portal = true,
+        hatch = true, lever = true, switch = true, keypad = true,
+        button = true, dig = true, digsite = true, cluebox = true,
     }
     local _HCP_SURF_ATTR = {
         "number", "digit", "symbol", "icon", "color", "colour", "order",
         "index", "value", "code", "clue", "answer", "shape", "flower", "fish", "tree",
+        "item", "piece", "fragment", "relic", "key", "icon", "digit", "glyph",
     }
     local function hcpBuildSymbolSurfaceLines(opts)
         opts = opts or {}
@@ -13313,7 +13397,7 @@ do
         local descs = hcpSafeDescendants(workspace, 5000, 0.4)
         for _, d in ipairs(descs) do
             if (os.clock() - t0) > DEADLINE or cancelled() then break end
-            if d:IsA("BasePart") or d:IsA("Decal") or d:IsA("Texture") then
+            if d:IsA("BasePart") or d:IsA("Decal") or d:IsA("Texture") or d:IsA("ImageLabel") then
                 local okN, full = pcall(function() return d:GetFullName() end)
                 if okN and type(full) == "string" then
                     local lp = full:lower()
@@ -13322,7 +13406,16 @@ do
                         local model = d:FindFirstAncestorOfClass("Model")
                         if model and model:FindFirstChildOfClass("Humanoid") then skip = true end
                         local part = d
-                        if not d:IsA("BasePart") then part = d.Parent end
+                        if not d:IsA("BasePart") then
+                            local p = d.Parent
+                            if p and p:IsA("BasePart") then
+                                part = p
+                            else
+                                local anc = nil
+                                pcall(function() anc = d:FindFirstAncestorWhichIsA("BasePart") end)
+                                if anc then part = anc end
+                            end
+                        end
                         local pos = nil
                         if part and part:IsA("BasePart") then
                             pcall(function() pos = part.Position end)
@@ -23215,27 +23308,40 @@ local function buildGui()
                 pcall(function()
                     local poe = QIE and (QIE.PlayOrderExtractor or QIE.PlayOrder)
                     if not poe then return end
-                    if type(cachedScripts) ~= "table" or #cachedScripts == 0 then return end
                     -- v20.42.6 (OpenCode finding 3): use real LITE_MODE global,
                     -- not _G._BA_LITE (which was never set). LITE_MODE is set
                     -- by auto-lite on large workspace/script counts + crash
                     -- latch, so this now correctly skips in auto-LITE games.
                     local isLite = (LITE_MODE == true)
-                    local seqs, skip = poe.scan(cachedScripts, {
-                        budgetSec = 2.0, maxScripts = 60, maxSequences = 20,
-                        liteMode = isLite,
-                    })
-                    if skip == "lite-mode skipped" then
-                        push("📜 PLAY-ORDER SEQUENCES (static) — skipped (LITE mode)")
-                        return
+                    -- v20.42.7 (OpenCode review note a): empty cachedScripts
+                    -- should NOT skip the workspace NPC scan — a sparse place
+                    -- with no client scripts can still have Humanoid.Dialog /
+                    -- ProximityPrompt / BillboardGui surfaces worth reporting.
+                    local hasScripts = (type(cachedScripts) == "table" and #cachedScripts > 0)
+                    local seqs = {}
+                    local scriptSkipLite = false
+                    if hasScripts then
+                        local s, skip = poe.scan(cachedScripts, {
+                            budgetSec = 2.0, maxScripts = 60, maxSequences = 20,
+                            liteMode = isLite,
+                        })
+                        if skip == "lite-mode skipped" then
+                            scriptSkipLite = true
+                        elseif s then
+                            seqs = s
+                        end
                     end
-                    if not seqs then seqs = {} end
                     -- v20.42.6 (OpenCode finding 1): also scrape workspace NPCs.
                     local wsSeqs = poe.scanWorkspaceNPCs and poe.scanWorkspaceNPCs({
                         liteMode = isLite, cap = 2000, budgetSec = 1.5, maxSequences = 12,
                     }) or {}
                     for _, s in ipairs(wsSeqs) do table.insert(seqs, s) end
-                    if #seqs == 0 then return end
+                    if #seqs == 0 then
+                        if scriptSkipLite then
+                            push("📜 PLAY-ORDER SEQUENCES (static) — skipped (LITE mode)")
+                        end
+                        return
+                    end
                     local nBound, nUnverified = 0, 0
                     for _, s in ipairs(seqs) do
                         if s.anchorVar then nBound = nBound + 1 else nUnverified = nUnverified + 1 end

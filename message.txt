@@ -345,6 +345,12 @@
                only: no scores, no confidence, no fire/CFrame/firetouch
                output; remote-reference resolution skipped when Hyperion /
                Byfron anti-cheat hints are present.
+    v20.43.28: DeepSeek word-boundary fix on num-assign filter: camelCase/
+               snake_case/digit tokenizer (hcpSplitVarTokens) used for whitelist
+               and skip-list matching; skip tokens must match whole words (no
+               substring rejects), "secretCooldown"/"codedCooldown"/"dialMax"/
+               "combCount" rejected, "passcodeDistance" kept because strong
+               input nouns password/passcode/keypad override a dimension token.
     v20.43.27: DeepSeek precision fix on v20.43.26 num-assign filter: removed
                bare "number" from _HCP_NUM_ASSIGN_KW (phoneNumber/errorNumber/
                questionNumber no longer match; codeNumber/safeNumber still match
@@ -743,7 +749,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.42.11"
+local ANALYZER_VERSION = "v20.43.28"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -13107,6 +13113,38 @@ do
         "amount", "total", "threshold", "limit", "offset", "delay", "interval",
         "speed", "rate", "radius", "range", "distance", "duration", "cooldown",
     }
+    -- v20.43.28 (DeepSeek): whole-token matching (camelCase/snake_case/digits)
+    -- instead of substring checks, so "min" doesn't hit "adminCode" etc.;
+    -- strong input nouns (password/passcode/keypad) win over a dimension word
+    -- such as passcodeDistance, while secretCooldown/codedCooldown/dialMax are
+    -- rejected via their whole skip token.
+    local _HCP_NUM_STRONG_KW = { password = true, passcode = true, keypad = true }
+    local function hcpSplitVarTokens(s)
+        local tokens, cur = {}, {}
+        local prevLower = false
+        local function flush()
+            if #cur > 0 then
+                tokens[#tokens + 1] = table.concat(cur):lower()
+                cur = {}
+            end
+        end
+        for i = 1, #s do
+            local ch = s:sub(i, i)
+            if ch:match("%u") then
+                if prevLower then flush() end
+                cur[#cur + 1] = ch
+                prevLower = false
+            elseif ch:match("%l") then
+                cur[#cur + 1] = ch
+                prevLower = true
+            else
+                flush()
+                prevLower = false
+            end
+        end
+        flush()
+        return tokens
+    end
     local _HCP_LIT_SKIP = {
         password = true, passcode = true, prompt = true, terminal = true,
         input = true, code = true, answer = true, text = true, name = true,
@@ -13313,18 +13351,26 @@ do
                     if #codeOnly <= 1200 then
                         for var, numStr in codeNoStr:gmatch("([%a_][%w_%.]*)%s*=%s*(%d+)") do
                             local vshort = var:match("([%a_][%w_]*)$") or var
-                            local vl = vshort:lower()
                             if #numStr >= 2 and #numStr <= 10 then
-                                local isNumVar, isHudVar = false, false
-                                for _, kw in ipairs(_HCP_NUM_ASSIGN_KW) do
-                                    if vl:find(kw, 1, true) then isNumVar = true; break end
-                                end
-                                if isNumVar then
+                                local tokens = hcpSplitVarTokens(vshort)
+                                local singleTok = (#tokens == 1)
+                                local isNumVar, isHudVar, isStrong = false, false, false
+                                for _, tok in ipairs(tokens) do
+                                    for _, kw in ipairs(_HCP_NUM_ASSIGN_KW) do
+                                        if tok == kw or (singleTok and tok:find(kw, 1, true)) then
+                                            isNumVar = true
+                                            break
+                                        end
+                                    end
+                                    if _HCP_NUM_STRONG_KW[tok] then isStrong = true end
                                     for _, sk in ipairs(_HCP_NUM_ASSIGN_SKIP) do
-                                        if vl:find(sk, 1, true) then isHudVar = true; break end
+                                        if tok == sk or (singleTok and tok:find(sk, 1, true)) then
+                                            isHudVar = true
+                                            break
+                                        end
                                     end
                                 end
-                                if isNumVar and not isHudVar then
+                                if isNumVar and (not isHudVar or isStrong) then
                                     addCand("num-assign", numStr, 9, path, lineNo, line)
                                 end
                             end

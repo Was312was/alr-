@@ -345,6 +345,12 @@
                only: no scores, no confidence, no fire/CFrame/firetouch
                output; remote-reference resolution skipped when Hyperion /
                Byfron anti-cheat hints are present.
+    v20.43.24: NON-TEXT CLUE SURFACES: for non-BasePart clue assets (ImageLabel/
+               Decal/Texture), token matching now also includes parent and
+               grandparent names (e.g. FlowerIcon frame containing generic
+               ImageLabel) so icon/color/digit context is picked up even when the
+               asset's own name is generic. BasePart matching unchanged; same
+               output/budget/caps.
     v20.43.23: DeepSeek keyword whitelist expansion for the general literal/numeric
                extractor: added vault, locker, cipher, combination, sequence, dial,
                safe, door, comb, pass (both _HCP_LIT_KW for literal phrases and
@@ -680,7 +686,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.43.23"
+local ANALYZER_VERSION = "v20.43.24"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -13522,6 +13528,19 @@ do
                         if not skip and pos then
                             local name = tostring(d.Name)
                             local lowN = name:lower()
+                            -- v20.43.24: for GUI/asset clues (ImageLabel/Decal/Texture),
+                            -- also include parent/grandparent names in token matching so
+                            -- e.g. Frame "FlowerIcon" containing "ImageLabel" gets icon/color tokens.
+                            if not d:IsA("BasePart") then
+                                local p1 = d.Parent
+                                local p2 = p1 and p1.Parent
+                                local ctxParts = {}
+                                if p1 then ctxParts[#ctxParts + 1] = tostring(p1.Name) end
+                                if p2 then ctxParts[#ctxParts + 1] = tostring(p2.Name) end
+                                if #ctxParts > 0 then
+                                    lowN = lowN .. " " .. table.concat(ctxParts, " "):lower()
+                                end
+                            end
                             local score = 0
                             local toks, seenT = {}, {}
                             for w in lowN:gmatch("%a+") do

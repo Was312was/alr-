@@ -535,6 +535,41 @@
                can produce multiple replicated effects); header prints total
                pair count. Per Qwen: ordering is the primary filter, time
                window is a loose upper bound (jitter-tolerant).
+    v20.42.6: PlayOrderExtractor bugfixes (OpenCode review of v20.42.5).
+               (1) Added legacy NPC workspace surface scrape via new
+               scanWorkspaceNPCs(opts): walks workspace for Humanoid
+               instances, collects Dialog+DialogChoice.UserDialog ordered by
+               Dialog.Priority asc (one sequence per model), with fallback
+               to ProximityPrompt.ActionText/ObjectText + BillboardGui
+               TextLabel.Text in discovery order. orderBy field distinguishes
+               "Dialog.Priority" vs "discovery".
+               (2) ordered-table sequences now set anchorVar = nil (they
+               never had a real branch stage binding — table-var name was
+               mislabelled). Table name moved to separate tableName field;
+               report prints "stage var: none — order unverified (table: X)".
+               (3) LITE guard uses real LITE_MODE global instead of unset
+               _G._BA_LITE; auto-LITE large games now correctly skip.
+    v20.42.5: PlayOrderExtractor — Cycle-4 audit Fixable #4 ORDER half.
+               Static play-order extractor in QIE/StaticTrace family. Scans
+               client scripts for (1) if/elseif branch chains keyed on a
+               stage-like identifier (stage/step/phase/sequence/page/
+               currentStage/currentStep/questStage/dialogueIndex/narrativeIndex/
+               chapter/pedestalIndex/roomIndex/waveIndex/levelIndex/
+               questProgress), pulling the first dialog/UI literal per branch;
+               (2) ordered table literals assigned to dialog/dialogue/steps/
+               sequence/order/conversation/lines/narrative/stages/phases/
+               pages/chapters/progression identifiers, requiring numeric OR
+               explicit [N] integer keys (named-field tables rejected).
+               Evidence tagging: each sequence shows "stage var: <var>" or
+               "stage var: none — order unverified". Clipping: "+N more
+               steps, see path:line" when >8 displayed. Honors LITE-mode
+               (opts.liteMode skips scan; report prints "skipped (LITE mode)").
+               Exposes QIE.PlayOrderExtractor + QIE.PlayOrder +
+               _G._BA_PlayOrderExtractor for OpenCode's HCP display hook.
+               New report section "📜 PLAY-ORDER SEQUENCES (static)" after
+               STATE GATES INVENTORY. Targets NDS Main #15, Pressure T3,
+               AR2 #8, RHS #11, Fisch M11, IT GIRL M14, Pet Sim M17, any
+               quest where talk-order IS the answer.
     v20.42.4: StateGateDetector attribute-name prioritization (cycle-1 audit
                Fixable #1). Scores each gate's attribute name for quest-
                relevance: contains quest/stage/secret/badge/progress keywords
@@ -582,7 +617,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.43.19"
+local ANALYZER_VERSION = "v20.42.6"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -4701,6 +4736,278 @@ function StateGateDetector.resolveValue(gate)
     if ok then return val, "ok" end
     return nil, "parent-missing"
 end
+
+-- ═════════════════════════════════════════════════════════════════════════════
+-- v20.42.5: PlayOrderExtractor — Static Play-Order Extractor. Cycle-4 audit
+-- Fixable #4 ORDER half: statically extract ORDERED NPC/quest stage sequences
+-- ("talk to X → then Y → then Z") from client script source. Match half is
+-- already covered by v20.43.9 QUEST CLUES + v20.43.14 synonym dictionary.
+-- Pure static scan — no getconstants, no runtime. Honors LITE-mode guard
+-- by default (opts.liteMode skips scan entirely, caller prints "skipped").
+-- ═════════════════════════════════════════════════════════════════════════════
+local PlayOrderExtractor = {}
+
+local _POE_STAGE_IDENTS = {
+    "stage", "step", "phase", "sequence", "page", "currentstage", "currentstep",
+    "queststage", "questphase", "dialogueindex", "dialogindex", "narrativeindex",
+    "chapter", "pedestalindex", "roomindex", "waveindex", "levelindex",
+    "questprogress",
+}
+local _POE_ORDER_IDENTS = {
+    "dialog", "dialogue", "dialogues", "steps", "sequence", "order",
+    "conversation", "lines", "narrative", "stages", "phases", "pages",
+    "chapters", "progression",
+}
+
+function PlayOrderExtractor._matchIdent(identLow, list)
+    for _, kw in ipairs(list) do
+        if identLow:find(kw, 1, true) then return true end
+    end
+    return false
+end
+
+function PlayOrderExtractor._lineAt(src, pos)
+    local before = src:sub(1, pos)
+    local _, n = before:gsub("\n", "\n")
+    return (n or 0) + 1
+end
+
+function PlayOrderExtractor._literalAfter(src, pos, lookahead)
+    local frag = src:sub(pos, pos + (lookahead or 400))
+    local lit = frag:match('"([^"\\]+)"') or frag:match("'([^'\\]+)'")
+    if lit and #lit >= 2 and #lit <= 220 then return lit end
+    return nil
+end
+
+function PlayOrderExtractor._scanIfChain(src, path)
+    local sequences = {}
+    for anchorStart, ident, num in src:gmatch("()if%s+([%a_][%w_%.]*)%s*==%s*(%d+)") do
+        local tail = ident:match("[^%.]+$") or ident
+        if PlayOrderExtractor._matchIdent(tail:lower(), _POE_STAGE_IDENTS) then
+            local line = PlayOrderExtractor._lineAt(src, anchorStart)
+            local steps = {}
+            local thenPos = src:find("then", anchorStart, true)
+            if thenPos then
+                local lit = PlayOrderExtractor._literalAfter(src, thenPos + 4, 400)
+                if lit then
+                    table.insert(steps, { stage = tonumber(num) or 0, text = lit })
+                end
+                local nextPos = thenPos + 4
+                while true do
+                    local eStart, eEnd, eIdent, eNum = src:find(
+                        "elseif%s+([%a_][%w_%.]*)%s*==%s*(%d+)", nextPos
+                    )
+                    if not eStart then break end
+                    if eIdent ~= ident then break end
+                    local eThen = src:find("then", eEnd, true)
+                    if not eThen then break end
+                    local eLit = PlayOrderExtractor._literalAfter(src, eThen + 4, 400)
+                    if eLit then
+                        table.insert(steps, { stage = tonumber(eNum) or 0, text = eLit })
+                    end
+                    nextPos = eThen + 4
+                    if #steps >= 32 then break end
+                end
+            end
+            if #steps >= 2 then
+                table.sort(steps, function(a, b) return (a.stage or 0) < (b.stage or 0) end)
+                table.insert(sequences, {
+                    kind = "if-chain",
+                    anchorVar = ident,
+                    path = path,
+                    line = line,
+                    steps = steps,
+                })
+            end
+        end
+    end
+    return sequences
+end
+
+function PlayOrderExtractor._scanOrderedTable(src, path)
+    local sequences = {}
+    for anchor, ident, body in src:gmatch("()([%a_][%w_]*)%s*=%s*{([^{}]*)}") do
+        if PlayOrderExtractor._matchIdent(ident:lower(), _POE_ORDER_IDENTS) then
+            local line = PlayOrderExtractor._lineAt(src, anchor)
+            local steps = {}
+            for k, v in body:gmatch("%[(%d+)%]%s*=%s*\"([^\"\\]+)\"") do
+                table.insert(steps, { stage = tonumber(k), text = v })
+            end
+            for k, v in body:gmatch("%[(%d+)%]%s*=%s*'([^'\\]+)'") do
+                table.insert(steps, { stage = tonumber(k), text = v })
+            end
+            if #steps == 0 then
+                if not body:find("[%a_][%w_]*%s*=") then
+                    local idx = 0
+                    for lit in body:gmatch('"([^"\\]+)"') do
+                        idx = idx + 1
+                        table.insert(steps, { stage = idx, text = lit })
+                    end
+                    if idx == 0 then
+                        for lit in body:gmatch("'([^'\\]+)'") do
+                            idx = idx + 1
+                            table.insert(steps, { stage = idx, text = lit })
+                        end
+                    end
+                end
+            end
+            if #steps >= 2 then
+                table.sort(steps, function(a, b) return (a.stage or 0) < (b.stage or 0) end)
+                table.insert(sequences, {
+                    kind = "ordered-table",
+                    anchorVar = nil,  -- v20.42.6 (OpenCode finding 2): table var
+                                      -- name is NOT a branch stage binding; order
+                                      -- is unverified. Expose table name via
+                                      -- separate tableName field instead.
+                    tableName = ident,
+                    path = path,
+                    line = line,
+                    steps = steps,
+                })
+            end
+        end
+    end
+    return sequences
+end
+
+-- v20.42.6 (OpenCode finding 1): legacy NPC surface scrape. Walks workspace
+-- for Humanoid instances and collects their Dialog/DialogChoice priority
+-- chains + nearby ProximityPrompt/BillboardGui text. Produces one sequence
+-- per Humanoid model. anchorVar stays nil (Priority IS the ordering); the
+-- orderBy field tells the report whether this is "Dialog.Priority" or just
+-- "discovery" order. Honors workspace cap + time budget; safe on big maps.
+function PlayOrderExtractor._collectModelNPCStep(model, steps)
+    local ok, desc = pcall(model.GetDescendants, model)
+    if not ok or not desc then return end
+    local prios = {}
+    for _, obj in ipairs(desc) do
+        if obj.ClassName == "Dialog" then
+            local okP, prio = pcall(function() return obj.Priority end)
+            local okI, init = pcall(function() return obj.InitialPrompt end)
+            if okI and type(init) == "string" and #init >= 2 then
+                table.insert(prios, { stage = (okP and type(prio) == "number") and prio or 0, text = init })
+            end
+            -- DialogChoice.UserDialog children
+            local okC, chk = pcall(obj.GetChildren, obj)
+            if okC and chk then
+                for _, dc in ipairs(chk) do
+                    if dc.ClassName == "DialogChoice" then
+                        local okU, ud = pcall(function() return dc.UserDialog end)
+                        if okU and type(ud) == "string" and #ud >= 2 then
+                            table.insert(prios, { stage = #prios + 1, text = ud })
+                        end
+                    end
+                end
+            end
+        end
+    end
+    if #prios > 0 then
+        table.sort(prios, function(a, b) return (a.stage or 0) < (b.stage or 0) end)
+        return prios, "Dialog.Priority"
+    end
+    -- Fallback: ProximityPrompt + BillboardGui.TextLabel text in discovery order.
+    local disc = {}
+    for _, obj in ipairs(desc) do
+        if obj.ClassName == "ProximityPrompt" then
+            local okA, at = pcall(function() return obj.ActionText end)
+            local okO, ot = pcall(function() return obj.ObjectText end)
+            local t = (okA and type(at) == "string" and #at >= 2) and at or nil
+            local t2 = (okO and type(ot) == "string" and #ot >= 2) and ot or nil
+            if t then table.insert(disc, { stage = #disc + 1, text = t }) end
+            if t2 then table.insert(disc, { stage = #disc + 1, text = t2 }) end
+        elseif obj:IsA("TextLabel") then
+            local parent = obj.Parent
+            if parent and parent:IsA("BillboardGui") then
+                local okT, t = pcall(function() return obj.Text end)
+                if okT and type(t) == "string" and #t >= 2 then
+                    table.insert(disc, { stage = #disc + 1, text = t })
+                end
+            end
+        end
+        if #disc >= 16 then break end
+    end
+    if #disc > 0 then return disc, "discovery" end
+    return nil
+end
+
+function PlayOrderExtractor.scanWorkspaceNPCs(opts)
+    opts = opts or {}
+    if opts.liteMode then return {}, "lite-mode skipped" end
+    local cap = tonumber(opts.cap) or 2000
+    local budget = tonumber(opts.budgetSec) or 1.5
+    local maxSeq = tonumber(opts.maxSequences) or 12
+    local t0 = os.clock()
+    local sequences = {}
+    local ok, ws = pcall(function() return workspace end)
+    if not ok or not ws then return sequences, nil end
+    local nodes = safeDescendants(ws, cap, budget)
+    local seenModels = {}
+    for _, n in ipairs(nodes) do
+        if (os.clock() - t0) > budget then break end
+        if #sequences >= maxSeq then break end
+        if n.ClassName == "Humanoid" then
+            local model = n.Parent
+            if model and not seenModels[model] then
+                seenModels[model] = true
+                local steps, orderBy = PlayOrderExtractor._collectModelNPCStep(model, nil)
+                if steps and #steps >= 1 then
+                    local path = ""
+                    local okP, fn = pcall(model.GetFullName, model)
+                    if okP then path = fn end
+                    table.insert(sequences, {
+                        kind = "npc-surface",
+                        anchorVar = nil,
+                        orderBy = orderBy or "discovery",
+                        path = path,
+                        line = 0,
+                        modelName = model.Name,
+                        steps = steps,
+                    })
+                end
+            end
+        end
+    end
+    return sequences, nil
+end
+
+function PlayOrderExtractor.scan(scripts, opts)
+    opts = opts or {}
+    if opts.liteMode then return {}, "lite-mode skipped" end
+    local budget = tonumber(opts.budgetSec) or 2.0
+    local maxScripts = tonumber(opts.maxScripts) or 60
+    local maxSeq = tonumber(opts.maxSequences) or 20
+    local t0 = os.clock()
+    local allSequences = {}
+    local scanned = 0
+    for _, s in ipairs(scripts or {}) do
+        if (os.clock() - t0) > budget then break end
+        if scanned >= maxScripts then break end
+        if #allSequences >= maxSeq * 2 then break end
+        local src = _readScriptSource(s)
+        if src and #src > 40 then
+            scanned = scanned + 1
+            local path = s:GetFullName()
+            for _, seq in ipairs(PlayOrderExtractor._scanIfChain(src, path)) do
+                table.insert(allSequences, seq)
+            end
+            for _, seq in ipairs(PlayOrderExtractor._scanOrderedTable(src, path)) do
+                table.insert(allSequences, seq)
+            end
+        end
+    end
+    table.sort(allSequences, function(a, b)
+        local la, lb = #a.steps, #b.steps
+        if la ~= lb then return la > lb end
+        local aa = (a.anchorVar ~= nil) and 1 or 0
+        local bb = (b.anchorVar ~= nil) and 1 or 0
+        if aa ~= bb then return aa > bb end
+        return (a.path or "") < (b.path or "")
+    end)
+    while #allSequences > maxSeq do table.remove(allSequences) end
+    return allSequences, nil
+end
+
+_G._BA_PlayOrderExtractor = PlayOrderExtractor
 
 -- ═════════════════════════════════════════════════════════════════════════════
 -- v20.17.1: WorldScan — enumerate everything the client can see that could be
@@ -9708,6 +10015,8 @@ QIE.LogScraper = LogScraper
 QIE.ServerProber = ServerProber
 QIE.WorldHintScanner = WorldHintScanner
 QIE.StateGateDetector = StateGateDetector
+QIE.PlayOrderExtractor = PlayOrderExtractor
+QIE.PlayOrder = PlayOrderExtractor
 
 -- v20.11.3 UI MAKEOVER: glassmorphism palette (darker base, lighter stroke)
 local C = {
@@ -22895,6 +23204,71 @@ local function buildGui()
                     end
                     if #gates > maxDisplay then
                         push(string.format("   ...and %d more gates", #gates - maxDisplay))
+                    end
+                end)
+
+                -- v20.42.5: PLAY-ORDER SEQUENCES — Cycle-4 audit Fixable #4
+                -- ORDER half. Statically extract ordered NPC/stage sequences
+                -- from client scripts (if/elseif stage chains + ordered table
+                -- literals). Match half is already covered by v20.43.9 +
+                -- v20.43.14. Pure static scan, LITE-mode aware.
+                pcall(function()
+                    local poe = QIE and (QIE.PlayOrderExtractor or QIE.PlayOrder)
+                    if not poe then return end
+                    if type(cachedScripts) ~= "table" or #cachedScripts == 0 then return end
+                    -- v20.42.6 (OpenCode finding 3): use real LITE_MODE global,
+                    -- not _G._BA_LITE (which was never set). LITE_MODE is set
+                    -- by auto-lite on large workspace/script counts + crash
+                    -- latch, so this now correctly skips in auto-LITE games.
+                    local isLite = (LITE_MODE == true)
+                    local seqs, skip = poe.scan(cachedScripts, {
+                        budgetSec = 2.0, maxScripts = 60, maxSequences = 20,
+                        liteMode = isLite,
+                    })
+                    if skip == "lite-mode skipped" then
+                        push("📜 PLAY-ORDER SEQUENCES (static) — skipped (LITE mode)")
+                        return
+                    end
+                    if not seqs then seqs = {} end
+                    -- v20.42.6 (OpenCode finding 1): also scrape workspace NPCs.
+                    local wsSeqs = poe.scanWorkspaceNPCs and poe.scanWorkspaceNPCs({
+                        liteMode = isLite, cap = 2000, budgetSec = 1.5, maxSequences = 12,
+                    }) or {}
+                    for _, s in ipairs(wsSeqs) do table.insert(seqs, s) end
+                    if #seqs == 0 then return end
+                    local nBound, nUnverified = 0, 0
+                    for _, s in ipairs(seqs) do
+                        if s.anchorVar then nBound = nBound + 1 else nUnverified = nUnverified + 1 end
+                    end
+                    push(string.format("📜 PLAY-ORDER SEQUENCES (static · %d sequence%s · %d stage-var bound · %d order-unverified):",
+                        #seqs, #seqs == 1 and "" or "s", nBound, nUnverified))
+                    local MAX_STEPS = 8
+                    for i, seq in ipairs(seqs) do
+                        local scriptShort = (seq.path or "?"):sub(1, 44)
+                        local anchor
+                        if seq.anchorVar then
+                            anchor = "stage var: " .. seq.anchorVar
+                        elseif seq.tableName then
+                            anchor = string.format("stage var: none — order unverified (table: %s)", seq.tableName)
+                        elseif seq.orderBy then
+                            anchor = string.format("stage var: none — ordered by %s", seq.orderBy)
+                        else
+                            anchor = "stage var: none — order unverified"
+                        end
+                        push(string.format("   [%d] %s  (%s · %d steps · %s:%d)",
+                            i, anchor, seq.kind or "?", #seq.steps,
+                            scriptShort, seq.line or 0))
+                        local showN = math.min(#seq.steps, MAX_STEPS)
+                        for j = 1, showN do
+                            local st = seq.steps[j]
+                            local txt = tostring(st.text or ""):gsub("\n", " "):sub(1, 90)
+                            push(string.format("        %d. [%s] %q",
+                                j, tostring(st.stage or j), txt))
+                        end
+                        if #seq.steps > MAX_STEPS then
+                            push(string.format("        ...+%d more steps, see %s:%d",
+                                #seq.steps - MAX_STEPS, scriptShort, seq.line or 0))
+                        end
                     end
                 end)
 

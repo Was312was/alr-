@@ -345,6 +345,12 @@
                only: no scores, no confidence, no fire/CFrame/firetouch
                output; remote-reference resolution skipped when Hyperion /
                Byfron anti-cheat hints are present.
+    v20.43.31: live _G.BA_LITE toggle: syncLiteMode() re-reads _G.BA_LITE at the
+               start of every Deep Analyze / Discover pass so it can be changed
+               without reloading: true = force LITE (skip decompile+GC), false =
+               force full scan (mine scripts even on huge maps; heavy), nil =
+               auto (large-map/script-count/crash heuristics). Report LITE note
+               now states whether it was forced or auto.
     v20.43.30: DeepSeek trailing-token rule for strong-noun override: override
                applies only when a code-like strong noun (password/passcode/pin/
                code/cipher) is the LAST token after camel/snake/digit split
@@ -771,7 +777,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.43.30"
+local ANALYZER_VERSION = "v20.43.31"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -779,6 +785,29 @@ _LAST_QUEST_MATCHES = {}
 -- v20.27.4: LITE_MODE skips the two native-risk passes (script decompile and
 -- GC scanning). Auto-enabled on very large maps; override with _G.BA_LITE=false.
 LITE_MODE = (_G.BA_LITE == true)
+
+-- v20.43.31: live _G.BA_LITE toggle without reloading the script.
+--   _G.BA_LITE = true  -> force LITE (skip decompile + GC)
+--   _G.BA_LITE = false -> force FULL scan (mine scripts even on huge maps; heavy)
+--   _G.BA_LITE = nil   -> auto (large-map / script-count / crash heuristics)
+-- Called at the start of every Deep Analyze / Discover pass.
+function syncLiteMode()
+    local flag = _G.BA_LITE
+    if flag == nil then
+        LITE_MODE = false  -- auto: heuristics below may re-enable it
+        return "auto"
+    end
+    if type(flag) == "string" then
+        local s = flag:lower():gsub("%s", "")
+        if s == "false" or s == "0" or s == "off" or s == "no" then
+            flag = false
+        elseif s == "true" or s == "1" or s == "on" or s == "yes" then
+            flag = true
+        end
+    end
+    LITE_MODE = (flag == true)
+    return LITE_MODE and "forced-lite" or "forced-full"
+end
 
 -- v20.27.6: latest scan anchors for the ESP COORDS button (was hardcoded WZ).
 LAST_COORD_ANCHORS = {}
@@ -17728,6 +17757,8 @@ local function buildGui()
         detailText.Text = "DEEP DISCOVER: reading Rolimon's badge index..."
         task.spawn(function()
             -- v20.40.2: crash latch + script-count LITE (Rivals: 1340 scripts)
+            -- v20.43.31: re-read _G.BA_LITE toggle first (nil = auto)
+            syncLiteMode()
             if _G.BA_LITE == nil and _prevCrashPhase() then LITE_MODE = true end
             _phaseTrace("DEEP DISCOVER: start")
             -- v20.33.0: Rolimon's first. It already indexes disabled/hidden
@@ -25663,6 +25694,8 @@ local function buildGui()
         -- v20.40.2: crash latch — if the last run in this place died mid-phase,
         -- go straight to LITE this time.
         local prevCrash = _prevCrashPhase()
+        -- v20.43.31: re-read _G.BA_LITE toggle (true=LITE, false=FULL, nil=auto)
+        syncLiteMode()
         if _G.BA_LITE == nil and prevCrash then
             LITE_MODE = true
         end
@@ -25671,6 +25704,7 @@ local function buildGui()
             LITE_MODE = true
         end
         setProgress(0.03, LITE_MODE and ("LITE MODE: decompile/GC skipped"
+            .. (_G.BA_LITE ~= nil and " (forced _G.BA_LITE=true)" or " (auto)")
             .. (prevCrash and (" · prev crash: " .. tostring(prevCrash)) or ""))
             or "phase 1/7: scanning scripts...")
 
@@ -27945,8 +27979,10 @@ local function buildGui()
             end
             if solPath then push("   💾 solution saved → " .. solPath) end
             if LITE_MODE then
-                push("   ⚡ LITE MODE — decompile + GC scans skipped (large map). " ..
-                    "script-defined route logic was NOT read; set _G.BA_LITE=false and re-run to mine scripts.")
+                local liteWhy = (_G.BA_LITE ~= nil) and "forced: _G.BA_LITE=true"
+                    or "auto: large map / script count / crash latch"
+                push("   ⚡ LITE MODE (" .. liteWhy .. ") — decompile + GC scans skipped. " ..
+                    "script-defined route logic was NOT read; set _G.BA_LITE=false and re-run (or Deep Analyze again) to mine scripts.")
             end
             push("")
             if cold._tokenSource then
@@ -29663,6 +29699,8 @@ local function buildGui()
                 -- 1) literal ids in scripts / instances / module returns
                 -- v20.40.2: same LITE gates as the Deep Discover button; the
                 -- on-load discover was still decompiling 1340 Rivals scripts.
+                -- v20.43.31: re-read _G.BA_LITE toggle first (nil = auto)
+                syncLiteMode()
                 if _G.BA_LITE == nil and _prevCrashPhase() then LITE_MODE = true end
                 cachedScripts = cachedScripts or collectScripts(function() end, function() return false end)
                 if _G.BA_LITE == nil and #cachedScripts >= 800 then LITE_MODE = true end

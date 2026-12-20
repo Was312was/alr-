@@ -345,6 +345,13 @@
                only: no scores, no confidence, no fire/CFrame/firetouch
                output; remote-reference resolution skipped when Hyperion /
                Byfron anti-cheat hints are present.
+    v20.43.35: HOTFIX loadstring compile failure "Out of local registers when
+               trying to allocate hcpRemoteNameFromExpr: exceeded limit 200".
+               v20.43.33/.34 added 8 top-level locals, pushing the main chunk over
+               Luau's 200 local-register limit. Converted them to globals:
+               FULL_MODE_ALLOWLIST_PATH, _baGCSnap/_baGCSnapAt, _baPhaseTimings,
+               _baPhaseOrder, _baPhaseActive, _baDeepAnalyzeStart, and
+               _baPhaseEnsure (now global function). No behavior change.
     v20.43.34: (Claude-lane) per-phase timing instrumentation. Zero behavior
                change. Adds _baPhaseTimings state + _baPhaseStart/End/Wrap
                helpers (xpcall-equivalent wrapper via pcall+table.pack preserves
@@ -826,7 +833,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.43.34"
+local ANALYZER_VERSION = "v20.43.35"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -835,7 +842,10 @@ _LAST_QUEST_MATCHES = {}
 -- GC scanning). Auto-enabled on very large maps; override with _G.BA_LITE=false
 -- ONLY on places explicitly allowlisted in BadgeAnalyzer/full_mode_allowlist.json
 -- (v20.43.33).
-local FULL_MODE_ALLOWLIST_PATH = "BadgeAnalyzer/full_mode_allowlist.json"
+-- v20.43.35: top-level globals, not locals - the main chunk was at the Luau
+-- 200-local register limit; new top-level locals broke loadstring compile
+-- ("Out of local registers ... hcpRemoteNameFromExpr"). Keep new state global.
+FULL_MODE_ALLOWLIST_PATH = "BadgeAnalyzer/full_mode_allowlist.json"
 LITE_MODE = (_G.BA_LITE == true)
 LITE_MODE_REASON = "auto"
 
@@ -1101,7 +1111,7 @@ local fireclickdetector = fireclickdetector or function(cd) if cd and cd.MouseCl
 
 -- v20.43.33: shared GC snapshot (one getgc(false) per Deep Analyze instead of
 -- three across DeepGC.scanConstants / findBadgeAssociatedConstants / scanClosures).
-local _baGCSnap, _baGCSnapAt = nil, 0
+_baGCSnap, _baGCSnapAt = nil, 0  -- v20.43.35: global (register-limit fix)
 function _baGetGCSnapshot()
     local now = os.clock()
     if _baGCSnap and (now - _baGCSnapAt) < 8 then
@@ -1125,17 +1135,18 @@ function _baResetGCSnapshot() _baGCSnap = nil; _baGCSnapAt = 0 end
 -- Analyze captures its own wall-clock TOTAL at the handler. _baPhaseWrap wraps
 -- scanner entrypoints so End fires even on error/early-return and preserves
 -- multi-return values via table.pack/unpack (several scanners return 2+ values).
-local _baPhaseTimings = {}
-local _baPhaseOrder = {}
-local _baPhaseActive = {}
-local _baDeepAnalyzeStart = 0
+-- v20.43.35: globals (not locals) - keeps main-chunk locals below Luau's 200 limit
+_baPhaseTimings = {}
+_baPhaseOrder = {}
+_baPhaseActive = {}
+_baDeepAnalyzeStart = 0
 function _baResetPhaseTimings()
     _baPhaseTimings = {}
     _baPhaseOrder = {}
     _baPhaseActive = {}
     _baDeepAnalyzeStart = os.clock()
 end
-local function _baPhaseEnsure(name)
+function _baPhaseEnsure(name)
     local t = _baPhaseTimings[name]
     if not t then
         t = { total = 0, count = 0, max = 0, cacheHits = 0, cacheMiss = 0 }

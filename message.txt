@@ -345,6 +345,22 @@
                only: no scores, no confidence, no fire/CFrame/firetouch
                output; remote-reference resolution skipped when Hyperion /
                Byfron anti-cheat hints are present.
+    v20.43.32: lag/perf pass (behavior-preserving). PassiveWatcher: refreshTouched
+               early-returns once the 100 Touched-hook cap is reached (was still
+               doing a 120-stud GetPartBoundsInBox + 300-part scoring pass every
+               3s forever), hookVisuals gets a persistent hook counter + no
+               longer reconnects the Transparency handler on already-hooked
+               parts, fewer nearby parts (600 vs 1200 / 350 vs 500), and slower
+               refresh intervals (touched 5s, interactables 10s, visuals 25s,
+               snapshots 1s). workspaceDescendants cache 10s->30s (stale-window
+               trade-off documented above the function); collectScripts
+               and discoverFromInstances reuse the cached workspace list
+               instead of re-walking it; auto-discover tighter (300 scripts /
+               8s, discoverFromInstances 6s, modules 20 / 5s / 0.8s wait).
+               Full-mode GC introspection capped + cooperative Heartbeat yields
+               every 150 closures (DeepGC.scanConstants 2000/1.5s,
+               findBadgeAssociatedConstants 4000/1.5s, inspectLoadedModules
+               12/2.5s, scanClosures 4000/1.5s).
     v20.43.31: live _G.BA_LITE toggle: syncLiteMode() re-reads _G.BA_LITE at the
                start of every Deep Analyze / Discover pass so it can be changed
                without reloading: true = force LITE (skip decompile+GC), false =
@@ -777,7 +793,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.43.31"
+local ANALYZER_VERSION = "v20.43.32"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -941,8 +957,12 @@ end
 -- instances that 15+ full GetDescendants() walks were the formatting stall.
 local _wsCache, _wsCacheAt, _wsCachePlace = nil, 0, nil
 function workspaceDescendants()
+    -- v20.43.32 perf: 30s snapshot cache (was 10s) to cut repeated 50k-node
+    -- BFS walks. TRADE-OFF: content spawned mid-cache-window may be up to 30s
+    -- stale for scanners using this cache (Deep Analyze refreshes on its own
+    -- when cache misses; user can re-run Deep Analyze for a fresh snapshot).
     local t = os.clock()
-    if _wsCache and _wsCachePlace == PlaceId and (t - _wsCacheAt) < 10 then
+    if _wsCache and _wsCachePlace == PlaceId and (t - _wsCacheAt) < 30 then
         return _wsCache
     end
     _wsCache = safeDescendants(workspace, 200000, 5)
@@ -1938,6 +1958,7 @@ SignalCluster.hookedClicks = {}     -- path -> true
 SignalCluster.touchTargets = {}     -- path -> BasePart (invisible/quest surfaces)
 SignalCluster.touchTargetCount = 0
 SignalCluster.visualPaths = {}      -- path|prop -> true (dedupe visual hooks
+SignalCluster.visualHookedCount = 0  -- v20.43.32 persistent visual-hook cap counter
 SignalCluster.MAX_VISUAL_HOOKS = 200
 SignalCluster.morse = nil           -- latest decoded Morse sequence
 SignalCluster.morseState = {}       -- path -> timing state
@@ -2242,7 +2263,7 @@ end
 function SignalCluster.refreshInteractables()
     -- v20.20.7: local box query only. The old full workspace walk every 6s
     -- was the biggest freeze/crash risk in large games.
-    local parts = _nearbyParts(300, 1200)
+    local parts = _nearbyParts(250, 600)
     local wired = 0
     local pf, cf, sf = 0, 0, 0
     local tAdded = 0
@@ -2299,14 +2320,16 @@ end
 -- Color on nearby lights, then feeds VISUAL_CHANGE into the Morse decoder.
 function SignalCluster.hookVisuals()
     if not LocalPlayer or not LocalPlayer.Character then return 0 end
+    local already = SignalCluster.visualHookedCount or 0
+    if already >= SignalCluster.MAX_VISUAL_HOOKS then return 0 end
     local VISUAL_TOKENS = {
         "orb","signal","beacon","flash","pulse","morse","lamp","light","glow",
         "rune","crystal","torch","lantern","gem","star","spark","emitter","bulb",
     }
-    local wired, count = 0, 0
+    local wired, count = 0, already
     local function hookProp(inst, prop, path, onFn, prevFn)
         local key = path .. "|" .. prop
-        if SignalCluster.visualPaths[key] then return end
+        if SignalCluster.visualPaths[key] then return false end
         local prev = prevFn and prevFn() or nil
         local lastOn
         local ok, c = pcall(function()
@@ -2335,27 +2358,37 @@ function SignalCluster.hookVisuals()
             SignalCluster.visualPaths[key] = true
             table.insert(SignalCluster.conns, c)
             wired = wired + 1
+            return true
         end
+        return false
     end
     local function attachLight(light, path)
-        hookProp(light, "Enabled", path, function(v)
+        if hookProp(light, "Enabled", path, function(v)
             return v == true
-        end)
-        hookProp(light, "Brightness", path, function(v)
+        end) then
+            count = count + 1
+            SignalCluster.visualHookedCount = count
+        end
+        if hookProp(light, "Brightness", path, function(v)
             return (tonumber(v) or 0) > 0.1
-        end)
-        hookProp(light, "Color", path, nil)
+        end) then
+            count = count + 1
+            SignalCluster.visualHookedCount = count
+        end
+        if hookProp(light, "Color", path, nil) then
+            count = count + 1
+            SignalCluster.visualHookedCount = count
+        end
     end
-    for _, d in ipairs(_nearbyParts(500, 1200)) do
+    for _, d in ipairs(_nearbyParts(350, 600)) do
         if count >= SignalCluster.MAX_VISUAL_HOOKS then break end
         if d:IsA("BasePart") then
             local okC, children = pcall(function() return d:GetChildren() end)
             if okC and children then
                 for _, ch in ipairs(children) do
+                    if count >= SignalCluster.MAX_VISUAL_HOOKS then break end
                     if ch:IsA("PointLight") or ch:IsA("SpotLight") or ch:IsA("SurfaceLight") then
                         attachLight(ch, ch:GetFullName())
-                        count = count + 1
-                        if count >= SignalCluster.MAX_VISUAL_HOOKS then break end
                     end
                 end
             end
@@ -2366,29 +2399,36 @@ function SignalCluster.hookVisuals()
             end
             if tok then
                 local path = d:GetFullName()
-                local prevTr = d.Transparency
-                local lastTrOn
-                local okT, cT = pcall(function()
-                    return d:GetPropertyChangedSignal("Transparency"):Connect(function()
-                        local tr = d.Transparency
-                        if math.abs(tr - prevTr) < 0.15 then return end
-                        local on = tr < prevTr
-                        prevTr = tr
-                        if lastTrOn == on then return end
-                        lastTrOn = on
-                        _signalPush({
-                            kind = "VISUAL_CHANGE", src = "visual",
-                            path = path, prop = "Transparency", value = tr, on = on,
-                        })
+                local tkey = path .. "|Transparency"
+                if not SignalCluster.visualPaths[tkey] and count < SignalCluster.MAX_VISUAL_HOOKS then
+                    local prevTr = d.Transparency
+                    local lastTrOn
+                    local okT, cT = pcall(function()
+                        return d:GetPropertyChangedSignal("Transparency"):Connect(function()
+                            local tr = d.Transparency
+                            if math.abs(tr - prevTr) < 0.15 then return end
+                            local on = tr < prevTr
+                            prevTr = tr
+                            if lastTrOn == on then return end
+                            lastTrOn = on
+                            _signalPush({
+                                kind = "VISUAL_CHANGE", src = "visual",
+                                path = path, prop = "Transparency", value = tr, on = on,
+                            })
+                        end)
                     end)
-                end)
-                if okT and cT then
-                    SignalCluster.visualPaths[path .. "|Transparency"] = true
-                    table.insert(SignalCluster.conns, cT)
-                    wired = wired + 1
+                    if okT and cT then
+                        SignalCluster.visualPaths[tkey] = true
+                        table.insert(SignalCluster.conns, cT)
+                        wired = wired + 1
+                        count = count + 1
+                        SignalCluster.visualHookedCount = count
+                    end
                 end
-                hookProp(d, "Color", path, nil)
-                count = count + 1
+                if count < SignalCluster.MAX_VISUAL_HOOKS and hookProp(d, "Color", path, nil) then
+                    count = count + 1
+                    SignalCluster.visualHookedCount = count
+                end
             end
         end
     end
@@ -2419,6 +2459,9 @@ local TOUCH_COOLDOWN = 1.5
 -- parts that have a prompt/tag/quest-named parent. Uses GetPartBoundsInBox
 -- around HRP within a 120-stud cube. Called every ~3s.
 function SignalCluster.refreshTouched()
+    -- v20.43.32 perf: once the touch-hook cap is reached this used to keep
+    -- doing a GetPartBoundsInBox + 300-part scoring pass every 3s forever.
+    if (SignalCluster.touchedCount or 0) >= SignalCluster.MAX_TOUCHED_HOOKS then return 0 end
     if not LocalPlayer or not LocalPlayer.Character then return 0 end
     local hrp = LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
     if not hrp then return 0 end
@@ -3170,7 +3213,7 @@ function PassiveWatcher.start()
     local snapAccum = 0
     local snapConn = RunService.Heartbeat:Connect(function(dt)
         snapAccum = snapAccum + dt
-        if snapAccum >= 0.5 then
+        if snapAccum >= 1.0 then
             snapAccum = 0
             local okSnap, snap = pcall(_pwSnapshot)
             if okSnap and snap then
@@ -3636,15 +3679,15 @@ function PassiveWatcher.start()
         refreshAccum = refreshAccum + dt
         interactAccum = interactAccum + dt
         visualAccum = visualAccum + dt
-        if refreshAccum >= 3.0 then
+        if refreshAccum >= 5.0 then
             refreshAccum = 0
             pcall(SignalCluster.refreshTouched)
         end
-        if interactAccum >= 6.0 then
+        if interactAccum >= 10.0 then
             interactAccum = 0
             pcall(SignalCluster.refreshInteractables)
         end
-        if visualAccum >= 10.0 then
+        if visualAccum >= 25.0 then
             visualAccum = 0
             pcall(SignalCluster.hookVisuals)
         end
@@ -6451,10 +6494,12 @@ function DeepGC.scanConstants(opts)
     local gcOk, gc = pcall(getgc, false)
     if not gcOk or type(gc) ~= "table" then return findings end
     local scanned = 0
+    local t0 = os.clock()
     for _, v in pairs(gc) do
-        if scanned >= 5000 then break end
+        if scanned >= 2000 or (os.clock() - t0) > 1.5 then break end
         if type(v) == "function" then
             scanned = scanned + 1
+            if scanned % 150 == 0 then yield() end
             pcall(function()
                 local consts = getconstants(v)
                 if type(consts) ~= "table" then return end
@@ -6520,9 +6565,10 @@ function DeepGC.findBadgeAssociatedConstants(badgeId)
     local t0 = os.clock()
     local scanned = 0
     for _, v in pairs(gc) do
-        if #results >= 20 or scanned >= 15000 or (os.clock() - t0) > 3 then break end
+        if #results >= 20 or scanned >= 4000 or (os.clock() - t0) > 1.5 then break end
         if type(v) == "function" then
             scanned = scanned + 1
+            if scanned % 150 == 0 then yield() end
             pcall(function()
                 local consts = getconstants(v)
                 if type(consts) ~= "table" then return end
@@ -6572,10 +6618,11 @@ function DeepGC.inspectLoadedModules(opts)
     local ok, mods = pcall(getModules)
     if not ok or type(mods) ~= "table" then return out end
     local t0 = os.clock()
+    local maxMods = math.min(tonumber(opts.maxModules) or 12, 12)
     for _, m in ipairs(mods) do
-        if #out >= (opts.maxModules or 40) or (os.clock() - t0) > 6 then break end
+        if #out >= maxMods or (os.clock() - t0) > 2.5 then break end
         pcall(function()
-            local ret = safeRequire(m, 1.2)
+            local ret = safeRequire(m, 0.75)
             if type(ret) ~= "table" then return end
             local keys, interesting = {}, 0
             for k, val in pairs(ret) do
@@ -10824,8 +10871,9 @@ local function collectScripts(progress, cancelled)
     local cap = math.min(MAX_SCRIPTS, 2500)
     for _, root in ipairs(SEARCH_ROOTS) do
         if cancelled() then return scripts end
-        if (os.clock() - t0) > 15 then return scripts end
-        for _, d in ipairs(safeDescendants(root, 100000, 4)) do
+        if (os.clock() - t0) > 12 then return scripts end
+        local desc = (root == workspace) and workspaceDescendants() or safeDescendants(root, 100000, 4)
+        for _, d in ipairs(desc) do
             n = n + 1
             if n % 300 == 0 then
                 if cancelled() then return scripts end
@@ -14734,11 +14782,11 @@ function discoverFromScripts(scripts, progress, cancelled)
     end
     local scanList = ordered
     for _, s in ipairs(rest) do scanList[#scanList + 1] = s end
-    local MAX_DISCOVER_SCRIPTS = 600
+    local MAX_DISCOVER_SCRIPTS = 300
     local t0 = os.clock()
     for i, s in ipairs(scanList) do
         if cancelled() then break end
-        if i > MAX_DISCOVER_SCRIPTS or (os.clock() - t0) > 15 then break end
+        if i > MAX_DISCOVER_SCRIPTS or (os.clock() - t0) > 8 then break end
         if progress and i % PROGRESS_EVERY == 0 then progress(i, math.min(#scanList, MAX_DISCOVER_SCRIPTS)) end
         local src = safeSource(s)
         yield()
@@ -14805,12 +14853,13 @@ function discoverFromInstances(progress, cancelled)
     local t0 = os.clock()
     for _, root in ipairs(SEARCH_ROOTS) do
         if cancelled() then break end
-        if (os.clock() - t0) > 10 then break end
-        for _, d in ipairs(safeDescendants(root, 100000, 3)) do
+        if (os.clock() - t0) > 6 then break end
+        local desc = (root == workspace) and workspaceDescendants() or safeDescendants(root, 100000, 3)
+        for _, d in ipairs(desc) do
             n = n + 1
-            if n % 500 == 0 then
+            if n % 250 == 0 then
                 if cancelled() then return ids, sources end
-                if (os.clock() - t0) > 10 then return ids, sources end
+                if (os.clock() - t0) > 6 then return ids, sources end
                 if progress then progress(n) end
                 yield()
             end
@@ -15436,7 +15485,7 @@ function discoverFromModules(modules, cancelled)
     local requiredCount = 0
     for _, m in ipairs(modules) do
         if cancelled() then break end
-        if (os.clock() - _t0) > 10 or requiredCount >= 40 then break end
+        if (os.clock() - _t0) > 5 or requiredCount >= 20 then break end
         if m:IsA("ModuleScript") then
             -- v20.17.2: requiring arbitrary modules can yield forever
             -- (top-level WaitForChild / while loops). only touch modules whose
@@ -15455,7 +15504,7 @@ function discoverFromModules(modules, cancelled)
                     done = true
                 end)
                 local waited = 0
-                while not done and waited < 1.5 do
+                while not done and waited < 0.8 do
                     task.wait(0.1)
                     waited = waited + 0.1
                 end
@@ -15730,12 +15779,12 @@ function scanClosures(badgeId, progress, cancelled)
     -- functions are probed with getconstants/getupvalues. hard-cap + newest slice.
     local total = #gc
     if total > 150000 then return hits end
-    local cap = math.min(total, MAX_GC_OBJS, 15000)
+    local cap = math.min(total, MAX_GC_OBJS, 4000)
     local startIdx = math.max(1, total - cap + 1)
     local t0 = os.clock()
     local i = startIdx
     while i <= total do
-        if cancelled() or (os.clock() - t0) > 3 then return hits end
+        if cancelled() or (os.clock() - t0) > 1.5 then return hits end
         local chunkEnd = math.min(i + GC_CHUNK - 1, total)
         for j = i, chunkEnd do
             local obj = gc[j]

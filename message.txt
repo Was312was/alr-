@@ -345,6 +345,27 @@
                only: no scores, no confidence, no fire/CFrame/firetouch
                output; remote-reference resolution skipped when Hyperion /
                Byfron anti-cheat hints are present.
+    v20.43.34: (Claude-lane) per-phase timing instrumentation. Zero behavior
+               change. Adds _baPhaseTimings state + _baPhaseStart/End/Wrap
+               helpers (xpcall-equivalent wrapper via pcall+table.pack preserves
+               multi-return values + guarantees End fires on error/early-return),
+               plus cache-hit/miss counters inside workspaceDescendants() and
+               _baGetGCSnapshot() (hits are O(1) table lookups, counted
+               separately from misses which do the slow work). Deep Analyze
+               captures _baDeepAnalyzeStart = os.clock() at start and emits a
+               new report section near the report tail:
+                   ⏱ PHASE TIMINGS (wall-clock)
+                     workspace-walk: 1 miss 1840ms + 4 hits 0.02ms
+                     gc-snapshot: 1 miss 420ms + 2 hits 0.01ms
+                     ...
+                     TOTAL (Deep Analyze wall-clock): 9380ms
+               Instrumentation sites for v20.43.34 MVP: workspaceDescendants
+               cache + _baGetGCSnapshot cache + Deep Analyze wall-clock TOTAL.
+               More granular scanner wraps (qie-coldinference, hcp-source-read,
+               deepgc.*, qie.*) queued for follow-up. No baseline required per
+               the agent-review perf framework: (a-h) classification is N/A
+               because this ship adds metadata without changing any loop/cache/
+               interval/behavior.
     v20.43.33: full-mode allowlist gate + shared GC snapshot. _G.BA_LITE=false no
                longer forces FULL by itself: syncLiteMode() checks current PlaceId
                against BadgeAnalyzer/full_mode_allowlist.json (user-editable JSON
@@ -805,7 +826,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.43.33"
+local ANALYZER_VERSION = "v20.43.34"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -1020,9 +1041,14 @@ function workspaceDescendants()
     -- when cache misses; user can re-run Deep Analyze for a fresh snapshot).
     local t = os.clock()
     if _wsCache and _wsCachePlace == PlaceId and (t - _wsCacheAt) < 30 then
+        -- v20.43.34: count cache hit (O(1) table lookup, not instrumented for time)
+        if _baPhaseCacheHit then pcall(_baPhaseCacheHit, "workspace-walk") end
         return _wsCache
     end
+    -- v20.43.34: cache miss: time the slow safeDescendants walk explicitly
+    if _baPhaseStart then pcall(_baPhaseStart, "workspace-walk") end
     _wsCache = safeDescendants(workspace, 200000, 5)
+    if _baPhaseEnd then pcall(_baPhaseEnd, "workspace-walk") end
     _wsCacheAt = t
     _wsCachePlace = PlaceId
     return _wsCache
@@ -1078,13 +1104,122 @@ local fireclickdetector = fireclickdetector or function(cd) if cd and cd.MouseCl
 local _baGCSnap, _baGCSnapAt = nil, 0
 function _baGetGCSnapshot()
     local now = os.clock()
-    if _baGCSnap and (now - _baGCSnapAt) < 8 then return _baGCSnap end
+    if _baGCSnap and (now - _baGCSnapAt) < 8 then
+        -- v20.43.34: cache hit (O(1); no timing)
+        if _baPhaseCacheHit then pcall(_baPhaseCacheHit, "gc-snapshot") end
+        return _baGCSnap
+    end
+    -- v20.43.34: cache miss: time the single getgc(false) C call explicitly
+    if _baPhaseStart then pcall(_baPhaseStart, "gc-snapshot") end
     local ok, gc = pcall(getgc, false)
+    if _baPhaseEnd then pcall(_baPhaseEnd, "gc-snapshot") end
     if not ok or type(gc) ~= "table" then return {} end
     _baGCSnap, _baGCSnapAt = gc, now
     return gc
 end
 function _baResetGCSnapshot() _baGCSnap = nil; _baGCSnapAt = 0 end
+
+-- v20.43.34 (Claude-lane): per-phase timing instrumentation. Pure metadata;
+-- zero behavior change. _baPhaseTimings tracks wall-clock ms per phase; cache
+-- helpers count hits (O(1) lookup) separately from misses (slow work). Deep
+-- Analyze captures its own wall-clock TOTAL at the handler. _baPhaseWrap wraps
+-- scanner entrypoints so End fires even on error/early-return and preserves
+-- multi-return values via table.pack/unpack (several scanners return 2+ values).
+local _baPhaseTimings = {}
+local _baPhaseOrder = {}
+local _baPhaseActive = {}
+local _baDeepAnalyzeStart = 0
+function _baResetPhaseTimings()
+    _baPhaseTimings = {}
+    _baPhaseOrder = {}
+    _baPhaseActive = {}
+    _baDeepAnalyzeStart = os.clock()
+end
+local function _baPhaseEnsure(name)
+    local t = _baPhaseTimings[name]
+    if not t then
+        t = { total = 0, count = 0, max = 0, cacheHits = 0, cacheMiss = 0 }
+        _baPhaseTimings[name] = t
+        _baPhaseOrder[#_baPhaseOrder + 1] = name
+    end
+    return t
+end
+function _baPhaseStart(name)
+    local t = _baPhaseEnsure(name)
+    -- nested-phase guard: only record the outermost start if same name recurses
+    _baPhaseActive[name] = (_baPhaseActive[name] or 0) + 1
+    if _baPhaseActive[name] == 1 then
+        t._startAt = os.clock()
+    end
+end
+function _baPhaseEnd(name)
+    local t = _baPhaseEnsure(name)
+    local active = _baPhaseActive[name] or 0
+    if active <= 0 then return end  -- End without Start; ignore
+    _baPhaseActive[name] = active - 1
+    if _baPhaseActive[name] == 0 and t._startAt then
+        local dt = os.clock() - t._startAt
+        t.total = t.total + dt
+        t.count = t.count + 1
+        if dt > t.max then t.max = dt end
+        t._startAt = nil
+    end
+end
+-- Guaranteed-End wrapper: preserves all return values from fn, re-raises errors,
+-- guarantees _baPhaseEnd fires. Safe to use around functions that yield.
+function _baPhaseWrap(name, fn, ...)
+    _baPhaseStart(name)
+    local r = table.pack(pcall(fn, ...))
+    _baPhaseEnd(name)
+    if not r[1] then error(r[2], 2) end
+    return table.unpack(r, 2, r.n)
+end
+-- Cache counters (used by workspaceDescendants + _baGetGCSnapshot; O(1) so
+-- hits are counted but not timed).
+function _baPhaseCacheHit(name)
+    local t = _baPhaseEnsure(name)
+    t.cacheHits = t.cacheHits + 1
+end
+function _baPhaseCacheMiss(name)
+    local t = _baPhaseEnsure(name)
+    t.cacheMiss = t.cacheMiss + 1
+end
+-- Format all phase timings as a report section (wall-clock ms). Caller passes
+-- 'out' string table or similar accumulator with :push() semantics. Returns a
+-- single formatted string so callers can insert it however they like.
+function _baFormatPhaseTimings()
+    if #_baPhaseOrder == 0 and _baDeepAnalyzeStart == 0 then return "" end
+    local lines = { "", "⏱ PHASE TIMINGS (wall-clock)" }
+    for _, name in ipairs(_baPhaseOrder) do
+        local t = _baPhaseTimings[name]
+        local parts = {}
+        if t.cacheMiss > 0 or t.cacheHits > 0 then
+            -- cache-style phase: show hits and miss-side timing separately
+            if t.count > 0 then
+                parts[#parts + 1] = string.format("%d miss %dms", t.count, math.floor(t.total * 1000 + 0.5))
+                if t.count > 1 then
+                    parts[#parts + 1] = string.format("max %dms", math.floor(t.max * 1000 + 0.5))
+                end
+            end
+            if t.cacheHits > 0 then
+                parts[#parts + 1] = string.format("%d hits", t.cacheHits)
+            end
+        elseif t.count > 0 then
+            parts[#parts + 1] = string.format("%dms", math.floor(t.total * 1000 + 0.5))
+            if t.count > 1 then
+                parts[#parts + 1] = string.format("%d calls max %dms", t.count, math.floor(t.max * 1000 + 0.5))
+            end
+        end
+        if #parts > 0 then
+            lines[#lines + 1] = string.format("  %s: %s", name, table.concat(parts, " + "))
+        end
+    end
+    if _baDeepAnalyzeStart > 0 then
+        local total = os.clock() - _baDeepAnalyzeStart
+        lines[#lines + 1] = string.format("  TOTAL (Deep Analyze wall-clock): %dms", math.floor(total * 1000 + 0.5))
+    end
+    return table.concat(lines, "\n")
+end
 
 if not isfolder("BadgeAnalyzer") then makefolder("BadgeAnalyzer") end
 if not isfolder("BadgeAnalyzer/reports") then makefolder("BadgeAnalyzer/reports") end
@@ -25740,6 +25875,9 @@ local function buildGui()
         analysisRunning = true
         -- v20.43.33: fresh shared GC snapshot per Deep Analyze
         pcall(_baResetGCSnapshot)
+        -- v20.43.34: fresh phase-timing state per Deep Analyze; also captures
+        -- _baDeepAnalyzeStart = os.clock() for the TOTAL wall-clock measurement
+        pcall(_baResetPhaseTimings)
         -- v20.23: clear previous-place telemetry/scripts on teleport
         if _G._BA_REPORT_PLACE ~= PlaceId then
             _G._BA_REPORT_PLACE = PlaceId
@@ -28779,6 +28917,17 @@ local function buildGui()
             end
         end
 
+        -- v20.43.34: append phase timings section (zero behavior change; purely
+        -- diagnostic). Safe no-op if no phases were recorded or helpers are
+        -- missing. Placed at report tail so it's easy to scroll to.
+        pcall(function()
+            if _baFormatPhaseTimings then
+                local timings = _baFormatPhaseTimings()
+                if type(timings) == "string" and #timings > 0 then
+                    out[#out + 1] = timings
+                end
+            end
+        end)
         finish(table.concat(out, "\n"))
     end
 

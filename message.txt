@@ -345,6 +345,16 @@
                only: no scores, no confidence, no fire/CFrame/firetouch
                output; remote-reference resolution skipped when Hyperion /
                Byfron anti-cheat hints are present.
+    v20.43.37: duplicate-decompile cuts (OpenCode-lane, Claude/OpenCode split).
+               (3) hcpDefaultGetSource now uses the outer sourceCache weak table
+               (shared with safeSource) instead of its own hcpSourceCache, so
+               full-mode HCP/extractors reuse sources already decompiled by
+               safeSource (and vice-versa); removed one top-level local.
+               (4) hcpCollectClientScripts result cached in
+               HiddenContentPredictor._hcpScriptCache (120s TTL + place match,
+               reset at Deep Analyze start) so the 6 HCP builders don't rebuild
+               the script inventory 6x per analysis. No behavior change beyond
+               avoiding duplicate work.
     v20.43.36: cooperative-yield pass for LITE Deep Analyze freezes. The HCP
                script-source loop and the 5 HCP extractor loops (ordered config,
                literal prompt, arithmetic/date, coop/party, remote inventory) ran
@@ -840,7 +850,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.43.36"
+local ANALYZER_VERSION = "v20.43.37"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -11549,6 +11559,12 @@ do
     end
 
     local function hcpCollectClientScripts()
+        -- v20.43.37: one inventory per Deep Analyze (6 HCP builders call this).
+        -- Cached for 120s + place match; reset at Deep Analyze start.
+        local cache = HiddenContentPredictor._hcpScriptCache
+        if cache and cache.place == PlaceId and (os.clock() - cache.at) < 120 and type(cache.list) == "table" then
+            return cache.list
+        end
         local list, seen = {}, {}
         local function addFrom(root, wantModules, weight, onlyInsideTool)
             if not root then return end
@@ -11610,16 +11626,19 @@ do
             if a.weight ~= b.weight then return a.weight < b.weight end
             return a.inst:GetFullName() < b.inst:GetFullName()
         end)
+        HiddenContentPredictor._hcpScriptCache = { place = PlaceId, at = os.clock(), list = list }
         return list
     end
 
     local MAX_CLIENT_SCRIPTS = 200
     local HCP_BYTECODE_CAP = 1000000
     local HCP_DECOMPILE_TIMEOUT = 0.75
-    local hcpSourceCache = setmetatable({}, { __mode = "k" })
+    -- v20.43.37: share the outer sourceCache (safeSource) with hcpDefaultGetSource
+    -- so the same script is not decompiled twice in full mode. Removed local
+    -- hcpSourceCache weak table (also frees a top-level register).
 
     local function hcpDefaultGetSource(inst, stats)
-        local cached = hcpSourceCache[inst]
+        local cached = sourceCache[inst]
         if cached ~= nil then
             if cached then
                 stats.sourceRead = stats.sourceRead + 1
@@ -11635,7 +11654,7 @@ do
             local bc = ""
             pcall(function() bc = getscriptbytecode(inst) or "" end)
             if #bc > HCP_BYTECODE_CAP then
-                hcpSourceCache[inst] = false
+                sourceCache[inst] = false
                 stats.sourceSkipped = stats.sourceSkipped + 1
                 return nil
             end
@@ -11646,7 +11665,7 @@ do
                 src = res
             end
         end
-        hcpSourceCache[inst] = src or false
+        sourceCache[inst] = src or false
         if src then
             stats.sourceRead = stats.sourceRead + 1
             return src
@@ -25913,6 +25932,8 @@ local function buildGui()
         -- v20.43.34: fresh phase-timing state per Deep Analyze; also captures
         -- _baDeepAnalyzeStart = os.clock() for the TOTAL wall-clock measurement
         pcall(_baResetPhaseTimings)
+        -- v20.43.37: fresh HCP script inventory per Deep Analyze
+        if HiddenContentPredictor then HiddenContentPredictor._hcpScriptCache = nil end
         -- v20.23: clear previous-place telemetry/scripts on teleport
         if _G._BA_REPORT_PLACE ~= PlaceId then
             _G._BA_REPORT_PLACE = PlaceId

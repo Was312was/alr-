@@ -345,6 +345,13 @@
                only: no scores, no confidence, no fire/CFrame/firetouch
                output; remote-reference resolution skipped when Hyperion /
                Byfron anti-cheat hints are present.
+    v20.43.36: cooperative-yield pass for LITE Deep Analyze freezes. The HCP
+               script-source loop and the 5 HCP extractor loops (ordered config,
+               literal prompt, arithmetic/date, coop/party, remote inventory) ran
+               for 1.2-4s with zero Heartbeat yields -> multi-second frozen
+               frames even in LITE mode. Added local pumpAt timers: yield() every
+               >50ms of loop work in all 6 loops. No globals/locals added at
+               top-level (register limit safe). Budgets/caps unchanged.
     v20.43.35: HOTFIX loadstring compile failure "Out of local registers when
                trying to allocate hcpRemoteNameFromExpr: exceeded limit 200".
                v20.43.33/.34 added 8 top-level locals, pushing the main chunk over
@@ -833,7 +840,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.43.35"
+local ANALYZER_VERSION = "v20.43.36"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -12210,7 +12217,14 @@ do
             end
         end
 
+        local pumpAt = os.clock()
         for i, inst in ipairs(selected) do
+            -- v20.43.36 perf: cooperative Heartbeat yield every ~50ms so a
+            -- long HCP source/decompile pass cannot freeze a frame for seconds.
+            if (os.clock() - pumpAt) > 0.05 then
+                yield()
+                pumpAt = os.clock()
+            end
             if cancelled() then break end
             if (os.clock() - t0) > budget then
                 stats.budgetCut = true
@@ -13351,7 +13365,9 @@ do
         local dummyStats = { sourceRead = 0, sourceSkipped = 0 }
         local seqs, seenKey = {}, {}
         local scanned, budgetCut = 0, false
+        local pumpAt = os.clock()
         for _, entry in ipairs(list) do
+            if (os.clock() - pumpAt) > 0.05 then yield(); pumpAt = os.clock() end
             if scanned >= MAX_CLIENT_SCRIPTS then break end
             if (os.clock() - t0) > DEADLINE or cancelled() then budgetCut = true; break end
             local inst = entry.inst
@@ -13598,7 +13614,9 @@ do
                 path = path, line = lineNo, ctx = ctx,
             }
         end
+        local pumpAt = os.clock()
         for _, entry in ipairs(list) do
+            if (os.clock() - pumpAt) > 0.05 then yield(); pumpAt = os.clock() end
             if scanned >= MAX_CLIENT_SCRIPTS then break end
             if (os.clock() - t0) > DEADLINE or cancelled() then budgetCut = true; break end
             local inst = entry.inst
@@ -14000,7 +14018,9 @@ do
                 path = path, line = lineNo, ctx = ctx,
             }
         end
+        local pumpAt = os.clock()
         for _, entry in ipairs(list) do
+            if (os.clock() - pumpAt) > 0.05 then yield(); pumpAt = os.clock() end
             if scanned >= MAX_CLIENT_SCRIPTS then break end
             if (os.clock() - t0) > DEADLINE or cancelled() then budgetCut = true; break end
             local inst = entry.inst
@@ -14130,7 +14150,9 @@ do
                 path = path, line = lineNo, ctx = ctx,
             }
         end
+        local pumpAt = os.clock()
         for _, entry in ipairs(list) do
+            if (os.clock() - pumpAt) > 0.05 then yield(); pumpAt = os.clock() end
             if scanned >= MAX_CLIENT_SCRIPTS then break end
             if (os.clock() - t0) > DEADLINE or cancelled() then budgetCut = true; break end
             local inst = entry.inst
@@ -14501,7 +14523,9 @@ do
         local t0 = os.clock()
         local cancelled = opts.cancelled or function() return false end
 
+        local pumpAt = os.clock()
         for _, inst in ipairs(selected) do
+            if (os.clock() - pumpAt) > 0.05 then yield(); pumpAt = os.clock() end
             if cancelled() or (os.clock() - t0) > 2.5 then
                 budgetCut = true
                 break

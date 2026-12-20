@@ -345,6 +345,20 @@
                only: no scores, no confidence, no fire/CFrame/firetouch
                output; remote-reference resolution skipped when Hyperion /
                Byfron anti-cheat hints are present.
+    v20.43.38: (Claude-lane) extend v20.43.34 per-phase timing to cover the
+               actual hotspots so v20.43.37's 25s-on-89-scripts data point
+               becomes a measurable breakdown instead of a guess. Adds
+               hcp-source phase (decompile path in hcpDefaultGetSource,
+               cache-hits counted separately), hcp-scan (full HCP
+               scanClientScripts pass), and per-builder phases for the 9
+               hcp builders dispatched in HiddenContentPredictor.buildReport
+               (hcp-hidden-ui, hcp-quest, hcp-ordered, hcp-objcoord,
+               hcp-literal, hcp-arith, hcp-coop, hcp-symbol, hcp-remote).
+               Also adds a MODE/REASON line at the top of the PHASE TIMINGS
+               block (shows LITE/FULL + LITE_MODE_REASON so reports are
+               self-describing). All wraps pcall-guarded and nil-checked so
+               degrade is silent on older trees. No new top-level locals.
+               No behavior change.
     v20.43.37: duplicate-decompile cuts (OpenCode-lane, Claude/OpenCode split).
                (3) hcpDefaultGetSource now uses the outer sourceCache weak table
                (shared with safeSource) instead of its own hcpSourceCache, so
@@ -850,7 +864,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.43.37"
+local ANALYZER_VERSION = "v20.43.38"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -1218,6 +1232,17 @@ end
 function _baFormatPhaseTimings()
     if #_baPhaseOrder == 0 and _baDeepAnalyzeStart == 0 then return "" end
     local lines = { "", "⏱ PHASE TIMINGS (wall-clock)" }
+    -- v20.43.38: self-describing mode/reason header so a pasted timings block
+    -- carries the MODE (LITE vs FULL) and the reason it ended up in that mode.
+    -- Globals, so pcall-guarded against being unset on older tree.
+    local okMode, modeLine = pcall(function()
+        local mode = LITE_MODE and "LITE" or "FULL"
+        local reason = tostring(LITE_MODE_REASON or "unknown")
+        return string.format("  MODE: %s (reason=%s)", mode, reason)
+    end)
+    if okMode and type(modeLine) == "string" then
+        lines[#lines + 1] = modeLine
+    end
     for _, name in ipairs(_baPhaseOrder) do
         local t = _baPhaseTimings[name]
         local parts = {}
@@ -11640,6 +11665,8 @@ do
     local function hcpDefaultGetSource(inst, stats)
         local cached = sourceCache[inst]
         if cached ~= nil then
+            -- v20.43.38: fast-path cache hits counted but not timed (O(1) lookup).
+            if _baPhaseCacheHit then pcall(_baPhaseCacheHit, "hcp-source") end
             if cached then
                 stats.sourceRead = stats.sourceRead + 1
                 return cached
@@ -11647,6 +11674,9 @@ do
             stats.sourceSkipped = stats.sourceSkipped + 1
             return nil
         end
+        -- v20.43.38: cache-miss path (inst.Source read + optional decompile) is
+        -- where the real cost lives on 89-script maps. Time just this branch.
+        if _baPhaseStart then pcall(_baPhaseStart, "hcp-source") end
         local src
         local ok, s = pcall(function() return inst.Source end)
         if ok and type(s) == "string" and #s > 0 then src = s end
@@ -11656,6 +11686,7 @@ do
             if #bc > HCP_BYTECODE_CAP then
                 sourceCache[inst] = false
                 stats.sourceSkipped = stats.sourceSkipped + 1
+                if _baPhaseEnd then pcall(_baPhaseEnd, "hcp-source") end
                 return nil
             end
             local t0 = os.clock()
@@ -11666,6 +11697,7 @@ do
             end
         end
         sourceCache[inst] = src or false
+        if _baPhaseEnd then pcall(_baPhaseEnd, "hcp-source") end
         if src then
             stats.sourceRead = stats.sourceRead + 1
             return src
@@ -14701,7 +14733,13 @@ do
 
     function HiddenContentPredictor.buildReport(opts)
         opts = opts or {}
-        local buckets, stats = HiddenContentPredictor.scanClientScripts(opts)
+        -- v20.43.38: time the full HCP scan pass (dominates in FULL mode).
+        local buckets, stats
+        if _baPhaseWrap then
+            buckets, stats = _baPhaseWrap("hcp-scan", HiddenContentPredictor.scanClientScripts, opts)
+        else
+            buckets, stats = HiddenContentPredictor.scanClientScripts(opts)
+        end
         local out = {}
         local function push(s) out[#out + 1] = s end
 
@@ -14904,6 +14942,9 @@ do
         -- v20.43.6: (J) HIDDEN / DISABLED UI PRE-SCAN
         do
             local okUI, uiLines = pcall(function()
+                if _baPhaseWrap then
+                    return _baPhaseWrap("hcp-hidden-ui", hcpBuildHiddenUiLines, opts)
+                end
                 return hcpBuildHiddenUiLines(opts)
             end)
             if okUI and type(uiLines) == "table" and #uiLines > 0 then
@@ -14915,6 +14956,9 @@ do
         -- v20.43.9: Fixable #4 - NPC / dialogue / riddle step list (read-only digest)
         do
             local okQC, qcLines = pcall(function()
+                if _baPhaseWrap then
+                    return _baPhaseWrap("hcp-quest", hcpBuildQuestClueLines, opts)
+                end
                 return hcpBuildQuestClueLines(opts)
             end)
             if okQC and type(qcLines) == "table" and #qcLines > 0 then
@@ -14926,6 +14970,9 @@ do
         -- v20.43.10: ordered config / sequence extractor (read-only)
         do
             local okOC, ocLines = pcall(function()
+                if _baPhaseWrap then
+                    return _baPhaseWrap("hcp-ordered", hcpBuildOrderedConfigLines, opts)
+                end
                 return hcpBuildOrderedConfigLines(opts)
             end)
             if okOC and type(ocLines) == "table" and #ocLines > 0 then
@@ -14937,6 +14984,9 @@ do
         -- v20.43.12: interactive-object coordinate checklist (read-only)
         do
             local okOB, obLines = pcall(function()
+                if _baPhaseWrap then
+                    return _baPhaseWrap("hcp-objcoord", hcpBuildObjCoordLines, opts)
+                end
                 return hcpBuildObjCoordLines(opts)
             end)
             if okOB and type(obLines) == "table" and #obLines > 0 then
@@ -14948,6 +14998,9 @@ do
         -- v20.43.13: chat-command / literal prompt extractor (read-only)
         do
             local okLP, lpLines = pcall(function()
+                if _baPhaseWrap then
+                    return _baPhaseWrap("hcp-literal", hcpBuildLiteralPromptLines, opts)
+                end
                 return hcpBuildLiteralPromptLines(opts)
             end)
             if okLP and type(lpLines) == "table" and #lpLines > 0 then
@@ -14959,6 +15012,9 @@ do
         -- v20.43.15: arithmetic / date-format rule extractor (read-only)
         do
             local okFM, fmLines = pcall(function()
+                if _baPhaseWrap then
+                    return _baPhaseWrap("hcp-arith", hcpBuildFormulaLines, opts)
+                end
                 return hcpBuildFormulaLines(opts)
             end)
             if okFM and type(fmLines) == "table" and #fmLines > 0 then
@@ -14970,6 +15026,9 @@ do
         -- v20.43.17: coop / party requirement extractor (read-only)
         do
             local okCG, cgLines = pcall(function()
+                if _baPhaseWrap then
+                    return _baPhaseWrap("hcp-coop", hcpBuildCoopGateLines, opts)
+                end
                 return hcpBuildCoopGateLines(opts)
             end)
             if okCG and type(cgLines) == "table" and #cgLines > 0 then
@@ -14981,6 +15040,9 @@ do
         -- v20.43.18: non-text clue surface scanner (read-only)
         do
             local okSS, ssLines = pcall(function()
+                if _baPhaseWrap then
+                    return _baPhaseWrap("hcp-symbol", hcpBuildSymbolSurfaceLines, opts)
+                end
                 return hcpBuildSymbolSurfaceLines(opts)
             end)
             if okSS and type(ssLines) == "table" and #ssLines > 0 then
@@ -14992,6 +15054,9 @@ do
         -- v20.43.5: (H) STATIC REMOTE / BINDABLE INVENTORY
         do
             local okRI, riLines = pcall(function()
+                if _baPhaseWrap then
+                    return _baPhaseWrap("hcp-remote", hcpBuildRemoteInventoryLines, opts)
+                end
                 return hcpBuildRemoteInventoryLines(opts)
             end)
             if okRI and type(riLines) == "table" and #riLines > 0 then

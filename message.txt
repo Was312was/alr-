@@ -345,6 +345,18 @@
                only: no scores, no confidence, no fire/CFrame/firetouch
                output; remote-reference resolution skipped when Hyperion /
                Byfron anti-cheat hints are present.
+    v20.43.33: full-mode allowlist gate + shared GC snapshot. _G.BA_LITE=false no
+               longer forces FULL by itself: syncLiteMode() checks current PlaceId
+               against BadgeAnalyzer/full_mode_allowlist.json (user-editable JSON
+               array of place ids or {"places":{[id]=true}}; missing/invalid =
+               empty). Not listed -> FULL refused, LITE forced, reason
+               "full-refused-not-allowlisted" (reported in progress + report LITE
+               note with file path + PlaceId). Listed -> FULL with reason
+               "forced-full-allowlisted" + report note. LITE_MODE_REASON exposed.
+               Also shared GC snapshot (_baGetGCSnapshot) so DeepGC.scanConstants,
+               DeepGC.findBadgeAssociatedConstants and scanClosures reuse ONE
+               getgc(false) per Deep Analyze (8s TTL, reset at Deep Analyze start)
+               instead of three blocking C calls.
     v20.43.32: lag/perf pass (behavior-preserving). PassiveWatcher: refreshTouched
                early-returns once the 100 Touched-hook cap is reached (was still
                doing a 120-stud GetPartBoundsInBox + 300-part scoring pass every
@@ -793,24 +805,57 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.43.32"
+local ANALYZER_VERSION = "v20.43.33"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
 
 -- v20.27.4: LITE_MODE skips the two native-risk passes (script decompile and
--- GC scanning). Auto-enabled on very large maps; override with _G.BA_LITE=false.
+-- GC scanning). Auto-enabled on very large maps; override with _G.BA_LITE=false
+-- ONLY on places explicitly allowlisted in BadgeAnalyzer/full_mode_allowlist.json
+-- (v20.43.33).
+local FULL_MODE_ALLOWLIST_PATH = "BadgeAnalyzer/full_mode_allowlist.json"
 LITE_MODE = (_G.BA_LITE == true)
+LITE_MODE_REASON = "auto"
+
+-- v20.43.33: FULL mode is opt-in per place. The allowlist file is a user-editable
+-- JSON array of place ids ([123, 456]) or {"places": {[123] = true}}.
+-- Missing/invalid file = empty allowlist -> _G.BA_LITE=false is refused and LITE
+-- is used. This prevents accidentally forcing full decompile+GC scans on
+-- anti-cheat-heavy experiences.
+function _baReadFullModeAllowlist()
+    local list = {}
+    local ok, txt = pcall(function() return readfile(FULL_MODE_ALLOWLIST_PATH) end)
+    if not ok or type(txt) ~= "string" or txt == "" then return list end
+    local okd, data = pcall(function()
+        return game:GetService("HttpService"):JSONDecode(txt)
+    end)
+    if not okd or type(data) ~= "table" then return list end
+    local function add(v)
+        local n = tonumber(v)
+        if n then list[n] = true end
+    end
+    local arr = data
+    if type(data.places) == "table" then arr = data.places end
+    if type(data.allow) == "table" then arr = data.allow end
+    for k, v in pairs(arr) do
+        if type(v) == "number" or type(v) == "string" then add(v) end
+        if v == true or v == false then add(k) end
+    end
+    return list
+end
 
 -- v20.43.31: live _G.BA_LITE toggle without reloading the script.
 --   _G.BA_LITE = true  -> force LITE (skip decompile + GC)
---   _G.BA_LITE = false -> force FULL scan (mine scripts even on huge maps; heavy)
+--   _G.BA_LITE = false -> request FULL scan; ALLOWED only if PlaceId is in
+--                         BadgeAnalyzer/full_mode_allowlist.json, else refused
 --   _G.BA_LITE = nil   -> auto (large-map / script-count / crash heuristics)
 -- Called at the start of every Deep Analyze / Discover pass.
 function syncLiteMode()
     local flag = _G.BA_LITE
     if flag == nil then
         LITE_MODE = false  -- auto: heuristics below may re-enable it
+        LITE_MODE_REASON = "auto"
         return "auto"
     end
     if type(flag) == "string" then
@@ -821,8 +866,20 @@ function syncLiteMode()
             flag = true
         end
     end
-    LITE_MODE = (flag == true)
-    return LITE_MODE and "forced-lite" or "forced-full"
+    if flag == true then
+        LITE_MODE = true
+        LITE_MODE_REASON = "forced-lite"
+        return "forced-lite"
+    end
+    local allow = _baReadFullModeAllowlist()
+    if not allow[PlaceId] then
+        LITE_MODE = true
+        LITE_MODE_REASON = "full-refused-not-allowlisted"
+        return LITE_MODE_REASON
+    end
+    LITE_MODE = false
+    LITE_MODE_REASON = "forced-full-allowlisted"
+    return LITE_MODE_REASON
 end
 
 -- v20.27.6: latest scan anchors for the ESP COORDS button (was hardcoded WZ).
@@ -1015,6 +1072,19 @@ local newcclosure = newcclosure or function(f) return f end
 local getscriptbytecode = getscriptbytecode or function() return "" end
 local fireproximityprompt = fireproximityprompt or function(p) if p and p.Triggered then p.Triggered:Fire(game:GetService("Players").LocalPlayer) end end
 local fireclickdetector = fireclickdetector or function(cd) if cd and cd.MouseClick then cd.MouseClick:Fire(game:GetService("Players").LocalPlayer) end end
+
+-- v20.43.33: shared GC snapshot (one getgc(false) per Deep Analyze instead of
+-- three across DeepGC.scanConstants / findBadgeAssociatedConstants / scanClosures).
+local _baGCSnap, _baGCSnapAt = nil, 0
+function _baGetGCSnapshot()
+    local now = os.clock()
+    if _baGCSnap and (now - _baGCSnapAt) < 8 then return _baGCSnap end
+    local ok, gc = pcall(getgc, false)
+    if not ok or type(gc) ~= "table" then return {} end
+    _baGCSnap, _baGCSnapAt = gc, now
+    return gc
+end
+function _baResetGCSnapshot() _baGCSnap = nil; _baGCSnapAt = 0 end
 
 if not isfolder("BadgeAnalyzer") then makefolder("BadgeAnalyzer") end
 if not isfolder("BadgeAnalyzer/reports") then makefolder("BadgeAnalyzer/reports") end
@@ -6491,8 +6561,8 @@ function DeepGC.scanConstants(opts)
         questflags = true, scanbadgegraph = true, _pwuilooksquestish = true,
         _pwulooksquestish = true,
     }
-    local gcOk, gc = pcall(getgc, false)
-    if not gcOk or type(gc) ~= "table" then return findings end
+    local gc = _baGetGCSnapshot()
+    if type(gc) ~= "table" or next(gc) == nil then return findings end
     local scanned = 0
     local t0 = os.clock()
     for _, v in pairs(gc) do
@@ -6559,9 +6629,8 @@ end
 function DeepGC.findBadgeAssociatedConstants(badgeId)
     local results = {}
     if LITE_MODE then return results end
-    local gcOk, gc = pcall(getgc, false)
-    if not gcOk or type(gc) ~= "table" then return results end
-    if #gc > 150000 then return results end
+    local gc = _baGetGCSnapshot()
+    if type(gc) ~= "table" or next(gc) == nil or #gc > 150000 then return results end
     local t0 = os.clock()
     local scanned = 0
     for _, v in pairs(gc) do
@@ -15773,8 +15842,8 @@ function scanClosures(badgeId, progress, cancelled)
     if LITE_MODE then return hits end
     progress(0, 1)
     yield()
-    local okGc, gc = pcall(getgc, false)
-    if not okGc or type(gc) ~= "table" then return hits end
+    local gc = _baGetGCSnapshot()
+    if type(gc) ~= "table" or next(gc) == nil then return hits end
     -- v20.27.3: huge Lua states (Rivals) freeze/crash when tens of thousands of
     -- functions are probed with getconstants/getupvalues. hard-cap + newest slice.
     local total = #gc
@@ -25669,6 +25738,8 @@ local function buildGui()
     local function runAnalysis(b)
         if analysisRunning then return end
         analysisRunning = true
+        -- v20.43.33: fresh shared GC snapshot per Deep Analyze
+        pcall(_baResetGCSnapshot)
         -- v20.23: clear previous-place telemetry/scripts on teleport
         if _G._BA_REPORT_PLACE ~= PlaceId then
             _G._BA_REPORT_PLACE = PlaceId
@@ -25752,10 +25823,9 @@ local function buildGui()
            or (AUTOSCALE_CACHE.scripts or 0) >= 3000) then
             LITE_MODE = true
         end
-        setProgress(0.03, LITE_MODE and ("LITE MODE: decompile/GC skipped"
-            .. (_G.BA_LITE ~= nil and " (forced _G.BA_LITE=true)" or " (auto)")
+        setProgress(0.03, LITE_MODE and ("LITE MODE: decompile/GC skipped (" .. tostring(LITE_MODE_REASON or "auto") .. ")"
             .. (prevCrash and (" · prev crash: " .. tostring(prevCrash)) or ""))
-            or "phase 1/7: scanning scripts...")
+            or ("FULL MODE: " .. tostring(LITE_MODE_REASON or "forced-full")))
 
         if not cachedScripts then
             cachedScripts = collectScripts(function(n)
@@ -28028,10 +28098,20 @@ local function buildGui()
             end
             if solPath then push("   💾 solution saved → " .. solPath) end
             if LITE_MODE then
-                local liteWhy = (_G.BA_LITE ~= nil) and "forced: _G.BA_LITE=true"
-                    or "auto: large map / script count / crash latch"
+                local liteWhy
+                if LITE_MODE_REASON == "full-refused-not-allowlisted" then
+                    liteWhy = "FULL requested but PlaceId " .. tostring(PlaceId)
+                        .. " is not in " .. FULL_MODE_ALLOWLIST_PATH .. "; using LITE"
+                elseif LITE_MODE_REASON == "forced-lite" then
+                    liteWhy = "forced: _G.BA_LITE=true"
+                else
+                    liteWhy = "auto: large map / script count / crash latch / heuristics"
+                end
                 push("   ⚡ LITE MODE (" .. liteWhy .. ") — decompile + GC scans skipped. " ..
-                    "script-defined route logic was NOT read; set _G.BA_LITE=false and re-run (or Deep Analyze again) to mine scripts.")
+                    "script-defined route logic was NOT read; to allow FULL mode add this PlaceId to "
+                    .. FULL_MODE_ALLOWLIST_PATH .. " and set _G.BA_LITE=false, then Deep Analyze again.")
+            elseif LITE_MODE_REASON == "forced-full-allowlisted" then
+                push("   ⚡ FULL MODE (user-allowlisted PlaceId " .. tostring(PlaceId) .. ") — decompile + GC scans active.")
             end
             push("")
             if cold._tokenSource then

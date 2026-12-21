@@ -345,6 +345,14 @@
                only: no scores, no confidence, no fire/CFrame/firetouch
                output; remote-reference resolution skipped when Hyperion /
                Byfron anti-cheat hints are present.
+    v20.43.39: COPY ALL LOG now appends separate sections for NET CORR LOG
+               (NetCorr.dump(): anchor/touch/badge/remote entries + active state)
+               and STATE WATCH LOG (StateWatcher.dump(): [+s] path · prop = value
+               events + active state) after the Deep Analyze report, in both
+               clipboard text and fulllog_*.txt files. Previously it copied only
+               lastFullReport (Deep Analyze report) because net/state buffers are
+               separate and only rendered by DUMP NET / DUMP STATE. Also keeps
+               existing liveLog section when no lastFullReport. No other changes.
     v20.43.38: (Claude-lane) extend v20.43.34 per-phase timing to cover the
                actual hotspots so v20.43.37's 25s-on-89-scripts data point
                becomes a measurable breakdown instead of a guess. Adds
@@ -864,7 +872,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.43.38"
+local ANALYZER_VERSION = "v20.43.39"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -29184,6 +29192,67 @@ local function buildGui()
             full = lastFullReport
         else
             full = table.concat(out, "\n")
+        end
+        -- v20.43.39: COPY ALL LOG used to contain ONLY the Deep Analyze report
+        -- lastFullReport (the NetCorr log and StateWatcher events live in their
+        -- own buffers and were only rendered by DUMP NET / DUMP STATE). Append
+        -- them as separate labelled sections so clipboard + full log include all 3.
+        do
+            local nl = {}
+            local okN, netLog = pcall(function()
+                if NetCorr and NetCorr.dump then return NetCorr.dump() end
+                return (NetCorr and NetCorr.log) or {}
+            end)
+            netLog = (okN and type(netLog) == "table") and netLog or {}
+            table.insert(nl, "")
+            table.insert(nl, string.format("--- NET CORR LOG (%d entries; correlator %s) ---",
+                #netLog, (NetCorr and NetCorr.active) and "ACTIVE" or "stopped"))
+            if #netLog == 0 then
+                table.insert(nl, "(no net log entries captured)")
+            else
+                for _, e in ipairs(netLog) do
+                    if e.kind == "STATE_ANCHOR" then
+                        table.insert(nl, string.format("[%s] anchor %s = %s", e.t or "?",
+                            tostring(e.reason or "?"):sub(1, 28), tostring(e.detail or ""):sub(1, 120)))
+                    elseif e.kind == "ANOMALY_TOUCH" then
+                        table.insert(nl, string.format("[%s] touch %s", e.t or "?", tostring(e.path or "?")))
+                    elseif e.kind == "BADGE_POP" then
+                        table.insert(nl, string.format("[%s] badge %s", e.t or "?", tostring(e.badgeId or "?")))
+                    else
+                        local argsVal = e.args
+                        if type(argsVal) == "table" then
+                            local parts = {}
+                            for ai, av in ipairs(argsVal) do
+                                if ai > 6 then break end
+                                parts[#parts + 1] = tostring(av):sub(1, 40)
+                            end
+                            argsVal = table.concat(parts, " ")
+                        end
+                        local argS = (argsVal and #tostring(argsVal) > 0)
+                            and ("  args: " .. tostring(argsVal):sub(1, 200)) or ""
+                        table.insert(nl, string.format("[%s] %s :%s%s", e.t or "?",
+                            tostring(e.remote or e.kind or "?"), e.method or "", argS))
+                    end
+                end
+            end
+            local okS, stateEvs = pcall(function()
+                if StateWatcher and StateWatcher.dump then return StateWatcher.dump() end
+                return (StateWatcher and StateWatcher.events) or {}
+            end)
+            stateEvs = (okS and type(stateEvs) == "table") and stateEvs or {}
+            table.insert(nl, "")
+            table.insert(nl, string.format("--- STATE WATCH LOG (%d events; watcher %s) ---",
+                #stateEvs, (StateWatcher and StateWatcher.active) and "ACTIVE" or "stopped"))
+            if #stateEvs == 0 then
+                table.insert(nl, "(no state events captured)")
+            else
+                for _, e in ipairs(stateEvs) do
+                    table.insert(nl, string.format("[+%.2fs] %s · %s = %s",
+                        e.t or 0, tostring(e.path or "?"):sub(1, 120),
+                        tostring(e.prop or "?"), tostring(e.value or ""):sub(1, 120)))
+                end
+            end
+            full = full .. "\n" .. table.concat(nl, "\n")
         end
         local copied = false
         local clipboardCap = 150000

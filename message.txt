@@ -353,6 +353,26 @@
                lastFullReport (Deep Analyze report) because net/state buffers are
                separate and only rendered by DUMP NET / DUMP STATE. Also keeps
                existing liveLog section when no lastFullReport. No other changes.
+    v20.43.44: (OpenCode-lane) full-wall-clock instrumentation for the ~20s
+               uninstrumented tier. PHASE TIMINGS previously covered only
+               workspace-walk/gc-snapshot, HCP, the five v20.43.40 qie
+               sub-phases and report-emit; all pre-QIE scan phases + the QIE
+               server bundle were untimed. Adds _baPhaseWrap timings for:
+               auto-scale, collect-scripts, scan-literal, scan-semantic,
+               scan-closures, extract-triggers, scan-graph, ws-hints, scan-tags,
+               scan-remotes, scan-leaderstats, teleport-data, scan-prereq,
+               scan-anticheat, obfuscation, scan-movement, scan-datastore,
+               scan-sequences, cluster-hits, teleport-bypass, teleport-enrich,
+               inplace-portals, player-probe, blank-prompts, invisible-items,
+               passcode-surfaces, passcode-oracle, remote-bind,
+               badge-context-trace, fp-ui, fp-award-sites, fp-peers,
+               collectible-groups, quest-definition, start-recon, search-triggers,
+               hcp-build-report, qie-synth, qie-write-solution, qie-cold-hyp,
+               qie-live-hyp, passive-watcher; and inside qie-cold: qie-gc-constants,
+               qie-gc-badge-consts, qie-gc-modules, qie-oracle-audit,
+               qie-oracle-meta, qie-log-findings, so the next forced-LITE run
+               accounts for the full wall-clock. No behavior change, no new
+               top-level locals.
     v20.43.43: WORLD TEXT SIGNS display cap 18 -> 60. Report previously printed
                first 18 and "...and N more", hiding real clue posters (e.g.
                DonationRoom Therapy advice lines in Secret 52). Scanner already
@@ -904,7 +924,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.43.43"
+local ANALYZER_VERSION = "v20.43.44"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -9512,13 +9532,16 @@ function QIE.coldInference(badgeId, scripts, badgeDesc, badgeName)
     end)
 
     -- v20.17.6: server introspection bundle — leaks the server CAN'T hide.
+    -- v20.43.44: time each server-bundle call individually (HTTP/GC suspects
+    -- for the uninstrumented ~20s). _baPhaseWrap re-raises; outer pcall keeps
+    -- the original silent-degrade behavior.
     local server = {}
-    pcall(function() server.gcConstants = DeepGC.scanConstants({ maxItems = 60 }) end)
-    pcall(function() server.gcByBadgeId = DeepGC.findBadgeAssociatedConstants(badgeId) end)
-    pcall(function() server.moduleReturns = DeepGC.inspectLoadedModules({ maxModules = 30 }) end)
-    pcall(function() server.oracleAudit = BadgeOracle.audit() end)
-    pcall(function() server.oracleMeta = BadgeOracle.fetchBadgeMeta(badgeId) end)
-    pcall(function() server.logFindings = LogScraper.findQuestRelated() end)
+    pcall(function() server.gcConstants = _baPhaseWrap("qie-gc-constants", DeepGC.scanConstants, { maxItems = 60 }) end)
+    pcall(function() server.gcByBadgeId = _baPhaseWrap("qie-gc-badge-consts", DeepGC.findBadgeAssociatedConstants, badgeId) end)
+    pcall(function() server.moduleReturns = _baPhaseWrap("qie-gc-modules", DeepGC.inspectLoadedModules, { maxModules = 30 }) end)
+    pcall(function() server.oracleAudit = _baPhaseWrap("qie-oracle-audit", BadgeOracle.audit) end)
+    pcall(function() server.oracleMeta = _baPhaseWrap("qie-oracle-meta", BadgeOracle.fetchBadgeMeta, badgeId) end)
+    pcall(function() server.logFindings = _baPhaseWrap("qie-log-findings", LogScraper.findQuestRelated) end)
     -- ServerProber only runs when the user has explicitly turned on net corr
     -- (which implies they want live introspection). Guard on PassiveWatcher being active.
     if _G.BA_ALLOW_SERVER_PROBE == true and PassiveWatcher and PassiveWatcher.active then
@@ -26176,7 +26199,7 @@ local function buildGui()
 
         -- AUTO-SCALE caps based on game size
         setProgress(0.02, "auto-scaling caps · probing game size...")
-        autoScaleCaps()
+        _baPhaseWrap("auto-scale", autoScaleCaps)
         -- v20.27.4: auto-lite on very large maps unless explicitly overridden
         -- v20.40.1: also auto-lite on script-heavy games (Rivals: thousands of
         -- modules; decompile is the native-risk path there even if ws < 35k)
@@ -26197,7 +26220,7 @@ local function buildGui()
             or ("FULL MODE: " .. tostring(LITE_MODE_REASON or "forced-full")))
 
         if not cachedScripts then
-            cachedScripts = collectScripts(function(n)
+            cachedScripts = _baPhaseWrap("collect-scripts", collectScripts, function(n)
                 setProgress(0.05, ("phase 1/7: scripts [%d]"):format(n))
             end, cancelled)
         end
@@ -26245,41 +26268,41 @@ local function buildGui()
         end
 
         setProgress(0.1, ("phase 2/7: literal id scan (%d scripts)"):format(#cachedScripts))
-        local scriptHits = scanScripts(b.id, cachedScripts, function(i, total)
+        local scriptHits = _baPhaseWrap("scan-literal", scanScripts, b.id, cachedScripts, function(i, total)
             setProgress(0.1 + 0.2 * (i / total), ("phase 2/7: literal [%d/%d]"):format(i, total))
         end, cancelled)
         if cancelled() then finish("cancelled."); setProgress(0); return end
 
         setProgress(0.3, "phase 3/7: semantic scan")
-        local semanticHits = scanSemantic(scanTokens, cachedScripts, function(i, total)
+        local semanticHits = _baPhaseWrap("scan-semantic", scanSemantic, scanTokens, cachedScripts, function(i, total)
             setProgress(0.3 + 0.2 * (i / total), ("phase 3/7: semantic [%d/%d]"):format(i, total))
         end, cancelled)
         if cancelled() then finish("cancelled."); setProgress(0); return end
 
         setProgress(0.5, "phase 4/7: gc closure walk")
-        local closureHits = scanClosures(b.id, function(i, total)
+        local closureHits = _baPhaseWrap("scan-closures", scanClosures, b.id, function(i, total)
             setProgress(0.5 + 0.15 * (i / total), ("phase 4/7: gc [%d/%d]"):format(i, total))
         end, cancelled)
         if cancelled() then finish("cancelled."); setProgress(0); return end
 
         setProgress(0.65, "phase 5/7: trigger extraction")
-        local triggers = extractTriggers(b.id, cachedScripts, function(i, total)
+        local triggers = _baPhaseWrap("extract-triggers", extractTriggers, b.id, cachedScripts, function(i, total)
             setProgress(0.65 + 0.1 * (i / total), ("phase 5/7: triggers [%d/%d]"):format(i, total))
         end, cancelled)
         if cancelled() then finish("cancelled."); setProgress(0); return end
 
         setProgress(0.75, "phase 6/7: badge graph")
-        local graph = scanBadgeGraph(cachedScripts, function(i, total)
+        local graph = _baPhaseWrap("scan-graph", scanBadgeGraph, cachedScripts, function(i, total)
             setProgress(0.75 + 0.15 * (i / total), ("phase 6/7: graph [%d/%d]"):format(i, total))
         end, cancelled)
         if cancelled() then finish("cancelled."); setProgress(0); return end
 
         setProgress(0.9, "phase 7/7: workspace / remotes / tags / stats")
-        local hints = scanWorkspaceHints(scanTokens, cancelled)
-        local tagHits = scanTags(scanTokens)
-        local remoteHits = scanRemotes(scanTokens)
-        local statHits = scanLeaderstats(scanTokens)
-        local teleData = inspectTeleportData()
+        local hints = _baPhaseWrap("ws-hints", scanWorkspaceHints, scanTokens, cancelled)
+        local tagHits = _baPhaseWrap("scan-tags", scanTags, scanTokens)
+        local remoteHits = _baPhaseWrap("scan-remotes", scanRemotes, scanTokens)
+        local statHits = _baPhaseWrap("scan-leaderstats", scanLeaderstats, scanTokens)
+        local teleData = _baPhaseWrap("teleport-data", inspectTeleportData)
 
         -- v20.9.9 FIX #2: save remote-hits to a separate per-place cache so
         -- subsequent subplace scans see this place's claim remotes.
@@ -26310,7 +26333,7 @@ local function buildGui()
 
         -- new 2026 features
         setProgress(0.90, "phase 8/14: prerequisite badge gates")
-        local prereqHits = scanBadgePrerequisites(cachedScripts, b.id, cancelled)
+        local prereqHits = _baPhaseWrap("scan-prereq", scanBadgePrerequisites, cachedScripts, b.id, cancelled)
         -- v20.24.2: unique count of CORROBORATED prerequisites (script also
         -- mentions this badge). shared/global gates are counted separately.
         local prereqStrong = 0
@@ -26325,10 +26348,11 @@ local function buildGui()
         end
 
         setProgress(0.92, "phase 9/14: anti-cheat hints")
-        local acHits = scanAntiCheatHints(cachedScripts, cancelled)
+        local acHits = _baPhaseWrap("scan-anticheat", scanAntiCheatHints, cachedScripts, cancelled)
 
         setProgress(0.94, "phase 10/14: obfuscation decoding")
         local obfDecoded = {}
+        _baPhaseStart("obfuscation")
         for _, h in ipairs(scriptHits) do
             local more = decodeObfuscation(h.snippet or "", cancelled)
             for _, d in ipairs(more) do table.insert(obfDecoded, d) end
@@ -26339,15 +26363,16 @@ local function buildGui()
             local more = decodeObfuscation(h.snippet or "", cancelled)
             for _, d in ipairs(more) do table.insert(obfDecoded, d) end
         end
+        _baPhaseEnd("obfuscation")
 
         setProgress(0.96, "phase 11/14: movement limits")
-        local maxWS, maxJP, nWS, nJP = scanMovementLimits(cachedScripts, cancelled)
+        local maxWS, maxJP, nWS, nJP = _baPhaseWrap("scan-movement", scanMovementLimits, cachedScripts, cancelled)
 
         setProgress(0.97, "phase 12/14: datastore detection")
-        local dsHits = scanDataStore(cachedScripts, cancelled)
+        local dsHits = _baPhaseWrap("scan-datastore", scanDataStore, cachedScripts, cancelled)
 
         setProgress(0.98, "phase 13/14: puzzle-sequence extraction")
-        local seqHits = scanSequences(cachedScripts, cancelled)
+        local seqHits = _baPhaseWrap("scan-sequences", scanSequences, cachedScripts, cancelled)
         -- v20.15.5: drop avatar/pet/housing/content-pack "order" tables.
         -- they are customization data, not quest puzzle answers.
         do
@@ -26374,14 +26399,14 @@ local function buildGui()
         for _, h in ipairs(hints) do
             if h.pos then table.insert(hintItems, h) end
         end
-        local hotspots = clusterHits(hintItems, 50)
+        local hotspots = _baPhaseWrap("cluster-hits", clusterHits, hintItems, 50)
 
         setProgress(0.994, "phase 15/16: teleport bypass scan")
         -- v20.11.4: pcall-guard every heavy phase so one bad instance
         -- (e.g. a UnionOperation lacking `.Shape`) can't abort the whole scan.
         local okTP, tpHits = pcall(function()
-            local h = scanTeleportBypass(cachedScripts, cancelled)
-            return enrichTeleportHits(h, cachedScripts, cancelled)
+            local h = _baPhaseWrap("teleport-bypass", scanTeleportBypass, cachedScripts, cancelled)
+            return _baPhaseWrap("teleport-enrich", enrichTeleportHits, h, cachedScripts, cancelled)
         end)
         if not okTP then
             diagNote("teleport scan error: " .. tostring(tpHits))
@@ -26390,24 +26415,24 @@ local function buildGui()
 
         -- v20.11.0 FIX #20+21: in-place portals + inventory state probe
         local okPortals, inPlacePortals = pcall(function()
-            return scanInPlacePortals(cachedScripts, cancelled)
+            return _baPhaseWrap("inplace-portals", scanInPlacePortals, cachedScripts, cancelled)
         end)
         if not okPortals then
             diagNote("scanInPlacePortals error: " .. tostring(inPlacePortals))
             inPlacePortals = {}
         end
-        local okPS, playerState = pcall(probePlayerInventoryAndState)
+        local okPS, playerState = pcall(_baPhaseWrap, "player-probe", probePlayerInventoryAndState)
         if not okPS or not playerState then
             playerState = { backpack = {}, equipped = {}, attributes = {}, leaderstats = {}, questFlags = {} }
         end
         -- v20.11.1 FIX #28: blank-prompt detector (quest-item signal)
-        local okBP, blankPrompts = pcall(function() return scanBlankPrompts(cancelled) end)
+        local okBP, blankPrompts = pcall(function() return _baPhaseWrap("blank-prompts", scanBlankPrompts, cancelled) end)
         if not okBP then
             diagNote("scanBlankPrompts error: " .. tostring(blankPrompts))
             blankPrompts = {}
         end
         -- v20.11.2 FIX #29: invisible-item detector (Transparency=1 quest items)
-        local okInv, invisibleItems = pcall(function() return scanInvisibleItems(cancelled) end)
+        local okInv, invisibleItems = pcall(function() return _baPhaseWrap("invisible-items", scanInvisibleItems, cancelled) end)
         if not okInv then
             diagNote("scanInvisibleItems error: " .. tostring(invisibleItems))
             invisibleItems = {}
@@ -26424,13 +26449,13 @@ local function buildGui()
             passcodeHits = {}
         else
             local okSurf, surfOrErr = pcall(function()
-                return scanPasscodeSurfaces(cancelled)
+                return _baPhaseWrap("passcode-surfaces", scanPasscodeSurfaces, cancelled)
             end)
             passcodeSurfaces = okSurf and surfOrErr or {}
             if not okSurf then diagNote("scanPasscodeSurfaces error: " .. tostring(surfOrErr)) end
 
             local okHits, hitsOrErr = pcall(function()
-                return scanPasscodeOracle(b.id, passcodeSurfaces, cachedScripts, cancelled)
+                return _baPhaseWrap("passcode-oracle", scanPasscodeOracle, b.id, passcodeSurfaces, cachedScripts, cancelled)
             end)
             passcodeHits = okHits and hitsOrErr or {}
             if not okHits then diagNote("scanPasscodeOracle error: " .. tostring(hitsOrErr)) end
@@ -26479,7 +26504,7 @@ local function buildGui()
 
         setProgress(0.9965, "phase 15.6/16: spatial binder")
         local okBind, remoteBindings = pcall(function()
-            return bindRemoteAnchors(remoteHits, cachedScripts, cancelled)
+            return _baPhaseWrap("remote-bind", bindRemoteAnchors, remoteHits, cachedScripts, cancelled)
         end)
         if not okBind then
             diagNote("bindRemoteAnchors error: " .. tostring(remoteBindings))
@@ -26501,7 +26526,7 @@ local function buildGui()
 
         setProgress(0.997, "phase 16/16: badge-id contextual trace")
         local okTrace, ctxTrace = pcall(function()
-            return traceBadgeContext(b.id, cachedScripts, cancelled)
+            return _baPhaseWrap("badge-context-trace", traceBadgeContext, b.id, cachedScripts, cancelled)
         end)
         if not okTrace then
             diagNote("traceBadgeContext error: " .. tostring(ctxTrace))
@@ -27240,17 +27265,17 @@ local function buildGui()
         -- are empty. opt-out per-source for perf tuning.
         local fpUI = { tokens = {}, phrases = {}, sources = {} }
         if not _G.DISABLE_FP_UI then
-            local okUI, rUI = pcall(_scrapeUIText, cancelled)
+            local okUI, rUI = pcall(_baPhaseWrap, "fp-ui", _scrapeUIText, cancelled)
             if okUI and rUI then fpUI = rUI end
         end
         local fpAwardSites = {}
         if not _G.DISABLE_FP_AWARD then
-            local okA, rA = pcall(_findAwardBadgeSites, cachedScripts, cancelled)
+            local okA, rA = pcall(_baPhaseWrap, "fp-award-sites", _findAwardBadgeSites, cachedScripts, cancelled)
             if okA and rA then fpAwardSites = rA end
         end
         local fpPeers = { players = {}, clusters = {} }
         if not _G.DISABLE_FP_PEERS then
-            local okP, rP = pcall(_scanPeerHotspots)
+            local okP, rP = pcall(_baPhaseWrap, "fp-peers", _scanPeerHotspots)
             if okP and rP then fpPeers = rP end
         end
 
@@ -27339,7 +27364,7 @@ local function buildGui()
         -- opt-out: _G.DISABLE_COLLECTIBLES = true
         local collectibleGroups = {}
         if not _G.DISABLE_COLLECTIBLES then
-            local okCG, cg = pcall(_detectCollectibleGroups, cancelled)
+            local okCG, cg = pcall(_baPhaseWrap, "collectible-groups", _detectCollectibleGroups, cancelled)
             if okCG and cg then collectibleGroups = cg end
         end
         if collectibleGroups and #collectibleGroups > 0 then
@@ -27913,7 +27938,7 @@ local function buildGui()
 
         -- v20.14: QUEST DEFINITION — read the actual mission/quest tables.
         local okQD, qdText = pcall(function()
-            return buildQuestDefinitionText(b, cachedScripts, cancelled)
+            return _baPhaseWrap("quest-definition", buildQuestDefinitionText, b, cachedScripts, cancelled)
         end)
         if okQD and type(qdText) == "string" and #qdText > 0 then
             push(qdText)
@@ -27923,7 +27948,7 @@ local function buildGui()
 
         -- v20.15: HIDDEN START RECON (A-C) — name-independent interaction intel.
         local okSR, srText = pcall(function()
-            return buildStartReconText(b, cachedScripts, cancelled)
+            return _baPhaseWrap("start-recon", buildStartReconText, b, cachedScripts, cancelled)
         end)
         if okSR and type(srText) == "string" and #srText > 0 then
             push(srText)
@@ -27945,7 +27970,7 @@ local function buildGui()
             end
             local okHCP, hcpText = pcall(function()
                 if not HiddenContentPredictor then return nil end
-                return HiddenContentPredictor.buildReport({
+                return _baPhaseWrap("hcp-build-report", HiddenContentPredictor.buildReport, {
                     lite = LITE_MODE == true,
                     cancelled = cancelled,
                     skipRemoteResolution = hcpSkipRemote,
@@ -27967,7 +27992,7 @@ local function buildGui()
         -- runs regardless of badge enabled/ref state.
         local searchTriggers = {}
         do
-            local okST, st = pcall(function() return scanSearchTriggers(cancelled, cachedScripts) end)
+            local okST, st = pcall(function() return _baPhaseWrap("search-triggers", scanSearchTriggers, cancelled, cachedScripts) end)
             if okST and type(st) == "table" then searchTriggers = st end
         end
         if #searchTriggers > 0 then
@@ -28259,6 +28284,7 @@ local function buildGui()
         -- v20.16: passive-watcher summary (sit-for-time, dwell, UI narration,
         -- silently-granted inventory, time-of-day) — the gap the remote
         -- correlator can't see on its own.
+        _baPhaseStart("passive-watcher")
         pcall(function()
             if not PassiveWatcher or not PassiveWatcher.badgePopSnapshot then return end
             local pw = PassiveWatcher.badgePopSnapshot(300)
@@ -28371,6 +28397,7 @@ local function buildGui()
                 end
             end
         end)
+        _baPhaseEnd("passive-watcher")
 
         -- ╔════ v20.17.1: QUEST INFERENCE ENGINE (cold-mode first) ════╗
         -- Lead with static analysis + live world scan — produces a walkthrough
@@ -28468,8 +28495,8 @@ local function buildGui()
             end
 
             -- ╔════ SOLUTION (printed first — the answer to "how do I earn this?") ════╗
-            local plan = QIE.synthesize(cold, badgeName, badgeDesc)
-            local solPath, solBody = QIE.writeSolution(selected and selected.id or 0, plan, badgeName, badgeDesc)
+            local plan = _baPhaseWrap("qie-synth", QIE.synthesize, cold, badgeName, badgeDesc)
+            local solPath, solBody = _baPhaseWrap("qie-write-solution", QIE.writeSolution, selected and selected.id or 0, plan, badgeName, badgeDesc)
             push("")
             for line in (solBody or ""):gmatch("([^\n]*)\n?") do
                 if line and #line > 0 then push(line) end
@@ -29071,7 +29098,7 @@ local function buildGui()
 
             -- 4. COLD HYPOTHESES — generated purely from static+world+description.
             -- These are available even when ZERO events have been observed.
-            local coldHyp = QIE.coldHypotheses(cold)
+            local coldHyp = _baPhaseWrap("qie-cold-hyp", QIE.coldHypotheses, cold)
             if #coldHyp > 0 then
                 push(string.format("   💭 cold hypotheses (%d, ranked — no pop required):", #coldHyp))
                 for i = 1, math.min(14, #coldHyp) do
@@ -29082,7 +29109,7 @@ local function buildGui()
             end
 
             -- 5. LIVE observation hypotheses (A→B causal pairs seen this session)
-            local liveHyp = QIE.Hypotheses.generate({ gateMatches = cold.gateMatches })
+            local liveHyp = _baPhaseWrap("qie-live-hyp", QIE.Hypotheses.generate, { gateMatches = cold.gateMatches })
             if #liveHyp > 0 then
                 push(string.format("   💭 live observations (%d, from this session):", #liveHyp))
                 for i = 1, math.min(10, #liveHyp) do

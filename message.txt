@@ -353,6 +353,11 @@
                lastFullReport (Deep Analyze report) because net/state buffers are
                separate and only rendered by DUMP NET / DUMP STATE. Also keeps
                existing liveLog section when no lastFullReport. No other changes.
+    v20.43.43: WORLD TEXT SIGNS display cap 18 -> 60. Report previously printed
+               first 18 and "...and N more", hiding real clue posters (e.g.
+               DonationRoom Therapy advice lines in Secret 52). Scanner already
+               collected up to WORLD_TEXT_MAX=200; only display cap changed.
+               No new locals.
     v20.43.42: narrow hookVisuals decor light filter per Claude review nit #1:
                dropped bare "podium" substring (legit quest award podiums exist in
                Giftsplosion/BGS/RPG/UBG); now skips only credits/donationroom/
@@ -899,7 +904,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.43.42"
+local ANALYZER_VERSION = "v20.43.43"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -28985,8 +28990,11 @@ local function buildGui()
                     end
                 end
                 if #signs > 0 then
+                    -- v20.43.43: show up to 60 signs (was 18). The 18-cap hid
+                    -- real clue posters such as the Therapy advice lines in
+                    -- Secret 52's DonationRoom ("...and 15 more").
                     push("   🪧 WORLD TEXT SIGNS (rendered on world surfaces — clues, not typed codes):")
-                    for i = 1, math.min(18, #signs) do
+                    for i = 1, math.min(60, #signs) do
                         local s = signs[i]
                         local posStr = ""
                         if s.pos then
@@ -29003,8 +29011,8 @@ local function buildGui()
                             stxt:sub(1, qlim), posStr, s.count or 1,
                             s.tag or "?", tostring(s.where or "?"):sub(1, 70)))
                     end
-                    if #signs > 18 then
-                        push(string.format("      ...and %d more", #signs - 18))
+                    if #signs > 60 then
+                        push(string.format("      ...and %d more", #signs - 60))
                     end
                     push("")
                 end

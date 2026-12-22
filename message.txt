@@ -353,6 +353,35 @@
                lastFullReport (Deep Analyze report) because net/state buffers are
                separate and only rendered by DUMP NET / DUMP STATE. Also keeps
                existing liveLog section when no lastFullReport. No other changes.
+    v20.43.49: (OpenCode-lane) C4 + H1 + H2 small-scope noise batch (cycle-11):
+               - C4 collectible groups: _matchCollectibleKeyword skips decor /
+                 display containers (*Display*, *Preview*, *Showcase*,
+                 *ShopItems, ExclusiveItemStands, bare Decor, and *Lights only
+                 when NOT a quest/collect/clue/secret/puzzle/token container);
+                 identical-instance output shows one also-at path (+N more);
+                 WIKI "COLLECT N ... FIRST" step emitted only when the chosen
+                 group shares a badge token (topMatched flag + preference
+                 bonus; _sharesBadgeToken is the same tokenizer used for
+                 relevance) - generic high-confidence groups no longer become
+                 false preconditions.
+               - C2 follow-up (DeepSeek .48 review): the 99 score bonus now
+                 requires date context on the line (day/month/year token or
+                 os.date / string.format).
+               - H1 num-assign: table-literal fields no longer score (Code = 10,
+                 {Secret = 20}, single-line {Code = 10}, multi-line { ... } rows)
+                 via per-line brace depth tracking + trailing ',' / '}' / ']'
+                 check. Real assignments (local code = 1234, obj.code = 1234)
+                 survive.
+               - H2 scanInvisibleItems: engine/boundary names (Bound/Bounds/
+                 Boundary/Bounding_Box, Invisible Wall, _BLUESCREEN/_GREENSCREEN/
+                 _BLACKSCREEN, DO_NOT_REMOVE_, DONTDELETE, exact DraggerPart /
+                 RotationDragger, SpawnCF, AfkWorldBillboard, COLLISION,
+                 tubecollision) and parts at origin (Position.Magnitude < 0.01)
+                 unless carrying quest-ish COLLECTION TAG, NAME (secret2/
+                 ChainEnd/Connect1/Button/lever/keypad/sign...) or ATTRIBUTE.
+                 Generic Light Piece / CenterPoint / any Dragger* dropped from
+                 the exclusion list per DeepSeek .49 review.
+               No new top-level locals.
     v20.43.48: (OpenCode-lane) C2 + C3 extractor hardening (cycle-11 triage):
                - C2 hcpBuildFormulaLines: strip Lua line comments before matching;
                  keyword/reject checks run on string-blanked code (printed text
@@ -1001,7 +1030,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.43.48"
+local ANALYZER_VERSION = "v20.43.49"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -14018,6 +14047,7 @@ do
             if type(src) == "string" and #src > 0 then
                 scanned = scanned + 1
                 local pos, lineNo = 1, 0
+                local braceDepth = 0
                 while pos <= #src do
                     lineNo = lineNo + 1
                     if lineNo % 250 == 0 and ((os.clock() - t0) > DEADLINE or cancelled()) then
@@ -14032,6 +14062,17 @@ do
                     -- -- enter code` doesn't borrow the comment's keyword.
                     local codeOnly = stripLuaLineComment(line)
                     local codeNoStr = blankStringContents(codeOnly)
+                    -- v20.43.49: H1 - track Lua table brace depth across lines
+                    -- so table-field rows (Code = 10, / {Secret = 20}) are not
+                    -- mistaken for real code/pin assignments.
+                    local braceBase = braceDepth
+                    do
+                        local bd = 0
+                        for ch in codeNoStr:gmatch("[{}]") do
+                            if ch == "{" then bd = bd + 1 else bd = bd - 1 end
+                        end
+                        braceDepth = math.max(0, braceDepth + bd)
+                    end
                     local kwLow = codeNoStr:lower()
                     local llow = kwLow
                     local hasLit = codeOnly:find('"', 1, true) or codeOnly:find("'", 1, true)
@@ -14101,9 +14142,23 @@ do
                     -- v20.43.26 (Qwen): bare unquoted integer assignments to
                     -- code/vault/safe/PIN-like variables (e.g. local vaultCode = 1234).
                     if #codeOnly <= 1200 then
-                        for var, numStr in codeNoStr:gmatch("([%a_][%w_%.]*)%s*=%s*(%d+)") do
+                        for sPos, var, numStr in codeNoStr:gmatch("()([%a_][%w_%.]*)%s*=%s*(%d+)") do
+                            -- v20.43.49: H1 - skip table-literal fields: any
+                            -- enclosing '{' (same line or multi-line) or a
+                            -- trailing ',' / '}' / ']' right after the number.
+                            local depth = braceBase
+                            for ch in codeNoStr:sub(1, sPos - 1):gmatch("[{}]") do
+                                if ch == "{" then depth = depth + 1 else depth = depth - 1 end
+                            end
+                            local numPos = codeNoStr:find(numStr, sPos + #var, true) or sPos
+                            local afterIdx = numPos + #numStr
+                            while afterIdx <= #codeNoStr and codeNoStr:sub(afterIdx, afterIdx):match("%s") do
+                                afterIdx = afterIdx + 1
+                            end
+                            local afterCh = codeNoStr:sub(afterIdx, afterIdx)
+                            local isTableField = depth > 0 or afterCh == "," or afterCh == "}" or afterCh == "]"
                             local vshort = var:match("([%a_][%w_]*)$") or var
-                            if #numStr >= 2 and #numStr <= 10 then
+                            if not isTableField and #numStr >= 2 and #numStr <= 10 then
                                 local tokens = hcpSplitVarTokens(vshort)
                                 local singleTok = (#tokens == 1)
                                 local isNumVar, isHudVar, isStrong = false, false, false
@@ -14513,10 +14568,16 @@ do
                                 if #exprs < 6 then exprs[#exprs + 1] = a .. " " .. op .. " " .. b end
                             end
                         end
+                        -- v20.43.48/.49: 99 bonus only in a date context
+                        -- (day/month/year token or os.date/string.format on the
+                        -- line) so price/damage/level 99 constants don't score.
+                        local hasDateCtx = hasWord(codeKw, "day") or hasWord(codeKw, "month")
+                            or hasWord(codeKw, "year") or codeLow:find("os.date", 1, true)
+                            or codeLow:find("string.format", 1, true)
                         for _, ex in ipairs(exprs) do
                             local sc = 2 + pathBonus
                             -- token-bounded 99 only (u99 / 999 / 9999 no longer score)
-                            if hasWord(ex:lower(), "99") then sc = sc + 4 end
+                            if hasDateCtx and hasWord(ex:lower(), "99") then sc = sc + 4 end
                             if hasMathKw then sc = sc + 2 end
                             if ex:find("%*") then sc = sc - 1 end
                             if sc >= 4 then addCand("arith", ex, sc, path, lineNo, trimmed) end
@@ -16914,7 +16975,69 @@ function scanInvisibleItems(cancelled)
                 or fullLower:find("dropvisual", 1, true) ~= nil
             -- v20.11.16: map/hub props (teleport nodes, robots, mannequins,
             -- podiums) are not quest items.
-            local isMapNoise = fullLower:find(".teleportlocations.", 1, true) ~= nil
+            -- v20.43.49: H2 - boundary walls, studio screens, engine cache/debug
+            -- parts and origin-parked helpers are not invisible quest items.
+            local isEngineName = nm == "bound" or nm == "bounds" or nm == "boundary"
+                or nm:find("bounding_box", 1, true) or nm:find("boundingbox", 1, true)
+                or nm:find("invisible wall", 1, true) or nm:find("invisiblewall", 1, true)
+                or nm:find("_bluescreen", 1, true) or nm:find("_greenscreen", 1, true)
+                or nm:find("_blackscreen", 1, true)
+                or nm:find("do_not_remove", 1, true) or nm:find("dontdelete", 1, true)
+                or nm == "draggerpart" or nm == "rotationdragger"
+                or nm == "spawncf"
+                or nm:find("afkworldbillboard", 1, true)
+                or nm == "collision" or nm == "tubecollision"
+            if isEngineName then engineNoise = true end
+            -- parts parked at the origin are templates/archetypes unless they
+            -- carry a quest-ish tag, NAME (secret2/ChainEnd/Connect1/Button...)
+            -- or attribute (DeepSeek .49 review: don't rely on tags alone)
+            local originNoise = false
+            if d.Position.Magnitude < 0.01 then
+                local relevantSig = false
+                for _, w in ipairs({ "quest", "secret", "key", "code", "hint",
+                    "trigger", "collect", "relic", "item", "puzzle", "chain",
+                    "connect", "button", "lever", "switch", "pad", "door",
+                    "portal", "chest", "clue", "symbol", "orb", "gem", "coin",
+                    "token", "keypad", "sign", "note" }) do
+                    if nm:find(w, 1, true) then relevantSig = true; break end
+                end
+                if not relevantSig then
+                    pcall(function()
+                        local tags = d:GetTags()
+                        if type(tags) == "table" then
+                            for _, tg in ipairs(tags) do
+                                local lt = tostring(tg):lower()
+                                if lt:find("quest", 1, true) or lt:find("secret", 1, true)
+                                   or lt:find("key", 1, true) or lt:find("code", 1, true)
+                                   or lt:find("hint", 1, true) or lt:find("trigger", 1, true)
+                                   or lt:find("collect", 1, true) or lt:find("relic", 1, true)
+                                   or lt:find("item", 1, true) then
+                                    relevantSig = true; break
+                                end
+                            end
+                        end
+                    end)
+                end
+                if not relevantSig then
+                    pcall(function()
+                        local attrs = d:GetAttributes()
+                        if type(attrs) == "table" then
+                            for k, v in pairs(attrs) do
+                                local kv = (tostring(k) .. " " .. tostring(v)):lower()
+                                if kv:find("quest", 1, true) or kv:find("secret", 1, true)
+                                   or kv:find("key", 1, true) or kv:find("code", 1, true)
+                                   or kv:find("hint", 1, true) or kv:find("trigger", 1, true)
+                                   or kv:find("collect", 1, true) or kv:find("relic", 1, true)
+                                   or kv:find("puzzle", 1, true) or kv:find("clue", 1, true) then
+                                    relevantSig = true; break
+                                end
+                            end
+                        end
+                    end)
+                end
+                originNoise = not relevantSig
+            end
+            local isMapNoise = originNoise or fullLower:find(".teleportlocations.", 1, true) ~= nil
                 or fullLower:find(".robots.", 1, true) ~= nil
                 or fullLower:find(".mannequins.", 1, true) ~= nil
                 or fullLower:find(".accessorymannequins.", 1, true) ~= nil
@@ -20910,8 +21033,24 @@ local function buildGui()
     end
     -- returns the matched keyword (stemmed) or nil
     local function _matchCollectibleKeyword(name)
+        local ln = tostring(name or ""):lower()
+        -- v20.43.49: C4 - decor/display containers are never collectible groups
+        -- (*Lights, *Display*, *Preview*, *Showcase*, *ShopItems,
+        --  ExclusiveItemStands, Bundle*_Preview, bare "Decor")
+        -- *Lights scoped to decor only: keep "Quest Lights"/"Collect Lights"
+        -- style containers; skip OrnamentLights-style decor strings.
+        local lightDecor = ln:match("lights?$") ~= nil
+            and not (ln:find("quest", 1, true) or ln:find("collect", 1, true)
+                or ln:find("clue", 1, true) or ln:find("secret", 1, true)
+                or ln:find("puzzle", 1, true) or ln:find("token", 1, true))
+        if lightDecor or ln:find("display", 1, true)
+           or ln:find("preview", 1, true) or ln:find("showcase", 1, true)
+           or ln:find("shopitems", 1, true) or ln:find("exclusiveitemstand", 1, true)
+           or ln == "decor" then
+            return nil
+        end
         -- fast whole-name check (handles "Items", "Collectibles", "Nymphs")
-        local wholeStem = _stemPlural(name:lower())
+        local wholeStem = _stemPlural(ln)
         if _COLLECTIBLE_KW[wholeStem] then return wholeStem end
         -- token walk
         for _, seg in ipairs(_nameSegments(name)) do
@@ -27678,12 +27817,13 @@ local function buildGui()
                     gi, g.containerShort, g.count, g.childClass, g.confidence, instTag))
                 push(string.format("        container: %s", (g.container or ""):sub(1, 70)))
                 if g._instances and g._instances > 1 and g._instancePaths then
-                    for _pIdx = 2, math.min(4, #g._instancePaths) do
+                    -- v20.43.49: C4 - one extra path is enough; rest collapsed
+                    for _pIdx = 2, math.min(2, #g._instancePaths) do
                         push(string.format("        + also at: %s",
                             (g._instancePaths[_pIdx] or ""):sub(1, 70)))
                     end
-                    if #g._instancePaths > 4 then
-                        push(string.format("        + %d more instance(s)", #g._instancePaths - 4))
+                    if #g._instancePaths > 2 then
+                        push(string.format("        + %d more instance(s)", #g._instancePaths - 2))
                     end
                 end
                 push(string.format("        matched keyword: '%s'", g.pattern))
@@ -27922,12 +28062,17 @@ local function buildGui()
         -- "collect 10 models first, THEN fire CheckRemote". generic — fires
         -- for any badge, any event (nymphs, trophies, gems, orbs, whatever).
         if collectibleGroups and #collectibleGroups > 0 then
-            -- pick the highest-confidence group
-            local topGroup = collectibleGroups[1]
+            -- v20.43.49: C4 - prefer the group whose folder/pattern shares a
+            -- badge token (e.g. "Ornaments" for a "Collect 3 Ornaments" badge);
+            -- only emit the WIKI precondition step when such a match exists.
+            local topGroup, topMatched, topScore = nil, false, -1
             for _, g in ipairs(collectibleGroups) do
-                if (g.confidence or 0) > (topGroup.confidence or 0) then topGroup = g end
+                local matched = _sharesBadgeToken(g.containerShort or "")
+                    or _sharesBadgeToken(g.pattern or "")
+                local score = (g.confidence or 0) + (matched and 100 or 0)
+                if score > topScore then topScore = score; topGroup = g; topMatched = matched end
             end
-            if topGroup and topGroup.count and topGroup.count > 0 then
+            if topGroup and topMatched and topGroup.count and topGroup.count > 0 then
                 wstep(string.format(
                     "COLLECT %d × %s from %s FIRST (precondition — server will reject claim without them). see 💎 COLLECTIBLE GROUPS block for coords.",
                     topGroup.count,

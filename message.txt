@@ -353,6 +353,26 @@
                lastFullReport (Deep Analyze report) because net/state buffers are
                separate and only rendered by DUMP NET / DUMP STATE. Also keeps
                existing liveLog section when no lastFullReport. No other changes.
+    v20.43.45: (OpenCode-lane) CommandBox / HDAdmin noise fixes (cycle-11
+               noise queue + Puzzle 2 report):
+               (a) new global _baIsAdminUiPath(path): admin-framework detection
+               per path segment (HDAdmin / HD Admin, Admin / AdminPanel /
+               AdminGui / AdminConsole, Cmdr, Adonis, SimpleAdmin, Kohl, CmdBar,
+               MenuTemplates, ModerateGui, DevConsole, ModerationPanel). The
+               game's own PlayerGui.CommandBox.Frame.TextBox (fires
+               ReplicatedStorage.CommandInput) is no longer tagged
+               "ADMIN - not puzzle input": _prIsAdminPath and
+               SignalCluster.hookTextBoxes._isAdmin now use the helper (no bare
+               "commandbox", no bare "command" placeholder, no substring
+               "admin" match on Administration/BadgeAdmin). _isAdminTextBox also
+               delegates to the helper.
+               (b) Hidden UI uiNoisePath + QIE uiPhrases filter now use
+               _baIsAdminUiPath: excludes HDAdmin.ViewportGui labels that leaked
+               into COLORED / NUMERIC TEXT in the Puzzle 2 report, while keeping
+               non-admin HUD/CommandBox labels. No new top-level locals.
+               Carryover check: hcpParentCenter verified Model-only since
+               v20.43.4 (BasePart returns Position unconditionally; Model uses
+               bbox >= 0.001 guard + primary-part fallback) - no code change.
     v20.43.44: (OpenCode-lane) full-wall-clock instrumentation for the ~20s
                uninstrumented tier. PHASE TIMINGS previously covered only
                workspace-walk/gc-snapshot, HCP, the five v20.43.40 qie
@@ -924,7 +944,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.43.44"
+local ANALYZER_VERSION = "v20.43.45"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -2260,6 +2280,37 @@ end
 -- v20.20.1: wrapped in do-end so locals don't bloat the main-chunk register
 -- budget. Only _G._BA_SignalCluster escapes the block.
 -- ═════════════════════════════════════════════════════════════════════════════
+-- v20.43.45: admin/console UI path classifier (global; no top-level locals).
+-- Admin-framework names are matched per dot-separated path segment (after
+-- stripping spaces/underscores/punctuation inside the segment) so a game's own
+-- puzzle CommandBox (PlayerGui.CommandBox.Frame.TextBox -> CommandInput) is
+-- not mislabelled ADMIN, while HD Admin / Cmdr / Kohl / Adonis consoles are.
+-- Generic "admin" only matches as a whole segment (not Administration /
+-- BadgeAdmin).
+function _baIsAdminUiPath(path)
+    local p = tostring(path or ""):lower()
+    local HD = "hd" .. "admin"
+    for seg in p:gmatch("[^%.]+") do
+        local comp = seg:gsub("[^%w]", "")
+        if comp == "admin" or comp == "admins" or comp == "moderategui"
+           or comp:find(HD, 1, true)
+           or comp:find("adminpanel", 1, true)
+           or comp:find("admingui", 1, true)
+           or comp:find("adminmenu", 1, true)
+           or comp:find("adminconsole", 1, true)
+           or comp:find("devconsole", 1, true)
+           or comp:find("moderationpanel", 1, true)
+           or comp:find("cmdr", 1, true)
+           or comp:find("adonis", 1, true)
+           or comp:find("simpleadmin", 1, true)
+           or comp:find("kohl", 1, true)
+           or comp:find("cmdbar", 1, true)
+           or comp:find("menutemplates", 1, true) then
+            return true
+        end
+    end
+    return false
+end
 do
 local SignalCluster = {}
 SignalCluster.active = false
@@ -2964,18 +3015,9 @@ function SignalCluster.hookTextBoxes()
         return p:find("chat", 1, true) ~= nil or p:find("coregui", 1, true) ~= nil
     end
     local function _isAdmin(tb)
-        local p = tostring(tb:GetFullName()):lower()
-        local ph = ""
-        pcall(function() ph = tostring(tb.PlaceholderText or ""):lower() end)
-        return p:find("commandbox", 1, true) ~= nil
-            or p:find("admin", 1, true) ~= nil
-            or p:find("cmdr", 1, true) ~= nil
-            or p:find("adonis", 1, true) ~= nil
-            or p:find("simpleadmin", 1, true) ~= nil
-            or p:find("kohl", 1, true) ~= nil
-            or p:find("cmdbar", 1, true) ~= nil
-            or p:find("menutemplates", 1, true) ~= nil
-            or ph:find("command", 1, true) ~= nil
+        -- v20.43.45: segment-based admin-framework check; bare CommandBox is
+        -- a normal (puzzle/command) input unless under an admin framework.
+        return _baIsAdminUiPath(tb:GetFullName())
     end
     local function hookBox(tb)
         if debounce[tb] then return end
@@ -3309,18 +3351,9 @@ function PuzzleReader.scan(opts)
     end
     -- v20.20.5: admin command consoles use code-like placeholders ("Type a
     -- command...") but are not puzzle inputs. Tag them instead of counting.
-    local function _prIsAdminPath(path, placeholder)
-        local p = tostring(path or ""):lower()
-        local ph = tostring(placeholder or ""):lower()
-        return p:find("commandbox", 1, true) ~= nil
-            or p:find("admin", 1, true) ~= nil
-            or p:find("cmdr", 1, true) ~= nil
-            or p:find("adonis", 1, true) ~= nil
-            or p:find("simpleadmin", 1, true) ~= nil
-            or p:find("kohl", 1, true) ~= nil
-            or p:find("cmdbar", 1, true) ~= nil
-            or p:find("menutemplates", 1, true) ~= nil
-            or ph:find("command", 1, true) ~= nil
+    -- v20.43.45: segment-based admin-framework check (see _baIsAdminUiPath).
+    local function _prIsAdminPath(path)
+        return _baIsAdminUiPath(path)
     end
     local scanned = 0
     local function visit(d)
@@ -3356,7 +3389,7 @@ function PuzzleReader.scan(opts)
             elseif d:IsA("TextBox") then
                 local ph = tostring(d.PlaceholderText or "")
                 local path = d:GetFullName()
-                if _prIsAdminPath(path, ph) then
+                if _prIsAdminPath(path) then
                     table.insert(out.excludedBoxes, {
                         path = path, placeholder = ph,
                         reason = "ADMIN - not puzzle input",
@@ -6092,6 +6125,7 @@ ADMIN_TEXTBOX_PATHS = { "moderategui", "admingui", "devconsole", "moderationpane
     -- v20.40.4: inventory/UI search boxes are not passcode inputs
     "searchbar", "searchslot", "inventorypage" }
 function _isAdminTextBox(path)
+    if _baIsAdminUiPath(path) then return true end
     local p = tostring(path or ""):lower()
     for _, s in ipairs(ADMIN_TEXTBOX_PATHS) do
         if p:find(s, 1, true) then return true end
@@ -9822,9 +9856,7 @@ function QIE.coldInference(badgeId, scripts, badgeDesc, badgeName)
                 if nUI > 4000 or (os.clock() - tUI) > 1 then break end
                 local fullLow = d:GetFullName():lower()
                 if (d:IsA("TextLabel") or d:IsA("TextButton"))
-                   and not fullLow:find("hd admin", 1, true)
-                   and not fullLow:find("commandbox", 1, true)
-                   and not fullLow:find("cmdr", 1, true) then
+                   and not _baIsAdminUiPath(fullLow) then
                     local okT, raw = pcall(function() return d.Text end)
                     if okT and type(raw) == "string" then
                         local txt = raw:gsub("<[^>]->", ""):gsub("%s+", " ")
@@ -12552,9 +12584,7 @@ do
                 or fullLow:find("__gr_coord_esp", 1, true) ~= nil
                 or fullLow:find("_esp_active", 1, true) ~= nil
                 or fullLow:find("coords_esp", 1, true) ~= nil
-                or fullLow:find("hd admin", 1, true) ~= nil
-                or fullLow:find("commandbox", 1, true) ~= nil
-                or fullLow:find("cmdr", 1, true) ~= nil
+                or _baIsAdminUiPath(fullLow)
         end
         local function uiNoiseText(txt)
             local l = txt:lower()

@@ -353,6 +353,26 @@
                lastFullReport (Deep Analyze report) because net/state buffers are
                separate and only rendered by DUMP NET / DUMP STATE. Also keeps
                existing liveLog section when no lastFullReport. No other changes.
+    v20.43.48: (OpenCode-lane) C2 + C3 extractor hardening (cycle-11 triage):
+               - C2 hcpBuildFormulaLines: strip Lua line comments before matching;
+                 keyword/reject checks run on string-blanked code (printed text
+                 like "Beam"/"error code" cannot trigger/veto); whole-token
+                 hasWord() for day/month/year and the 99 bonus (day_of / myDays
+                 / day1 / u99 / 999 / 9999 no longer match); reject engine/FX/
+                 UI math lines (CFrame/Vector2/3/.new(/task.wait/task.delay/
+                 Tween/RenderPriority/NumberSequence/ColorSequence/Color3/UDim/
+                 Lerp/.Volume/.Transparency/.Size/LayoutOrder/AbsolutePosition/
+                 AbsoluteSize/os.clock/Ray.new/Motor6D/ParticleEmitter/
+                 ParticleGui/Beam./Trail./Attachment./math.min/max/clamp/Camera
+                 controller/camera.cframe/CurrentCamera); date-fmt/date-literal
+                 extraction runs on comment-stripped code only.
+               - C3 hcpBuildLiteralPromptLines: remove generic chat/chatted emote
+                 trigger tokens (matched ClientChatModules, NPC :Chat("Goodbye!")
+                 and Chatted hooks); keep emote/emotes/emoteanim/dance/fart and
+                 add playemote.
+               Note from v20.43.47 (DeepSeek review): _baPlayerNamesCache has
+               1s staleness by design; _baIsPlayerInstance's bounded ancestor
+               walk covers player-join races. No new top-level locals.
     v20.43.47: (OpenCode-lane) C1 player-descendant filter widening (cycle-11
                triage; 7/7 retest crosscut). New globals _baIsPlayerNoisePath and
                _baIsPlayerInstance (no top-level locals):
@@ -981,7 +1001,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.43.47"
+local ANALYZER_VERSION = "v20.43.48"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -14026,10 +14046,13 @@ do
                         end
                         -- v20.43.19: token-based emote detection (plain "emote"
                         -- substring falsely matched Remotes/RemoteEvent lines)
+                        -- v20.43.48: C3 - drop generic chat/chatted tokens (they
+                        -- matched ClientChatModules, NPC :Chat("Goodbye!") and
+                        -- Chatted hooks); keep explicit emote/dance + PlayEmote.
                         local isEmoteLine = false
                         for w in kwLow:gmatch("%a+") do
                             if w == "emote" or w == "emotes" or w == "emoteanim"
-                               or w == "dance" or w == "fart" or w == "chat" or w == "chatted" then
+                               or w == "dance" or w == "fart" or w == "playemote" then
                                 isEmoteLine = true
                                 break
                             end
@@ -14374,6 +14397,19 @@ do
         opts = opts or {}
         local out = {}
         local function push(s) out[#out + 1] = s end
+        -- v20.43.48: C2 - whole-token match so day_of / myDays / day1 / u99 /
+        -- 999 / 9999 cannot masquerade as date tokens or the magic 99.
+        local function hasWord(low, w)
+            local init = 1
+            while true do
+                local a = low:find(w, init, true)
+                if not a then return false end
+                local before = a > 1 and low:sub(a - 1, a - 1) or ""
+                local after = low:sub(a + #w, a + #w)
+                if not before:match("[%w_]") and not after:match("[%w_]") then return true end
+                init = a + #w
+            end
+        end
         local cancelled = opts.cancelled or function() return false end
         local t0 = os.clock()
         local DEADLINE = opts.lite and 1.2 or 1.7
@@ -14417,51 +14453,96 @@ do
                     local nl = src:find("\n", pos, true)
                     local line = nl and src:sub(pos, nl - 1) or src:sub(pos)
                     pos = nl and (nl + 1) or (#src + 1)
-                    local llow = line:lower()
                     local trimmed = line:gsub("^%s+", ""):gsub("%s+$", "")
+                    -- v20.43.48: C2 - strip Lua line comments; blank string
+                    -- contents for keyword/reject checks so printed text such as
+                    -- "Beam"/"error code" does not trigger or veto a rule.
+                    local codeOnly = stripLuaLineComment(line)
+                    local codeLow = codeOnly:lower()
+                    local codeKw = blankStringContents(codeOnly):lower()
                     if #line <= 1400 and #trimmed > 0 then
-                        local hasMathKw = llow:find("ingredient", 1, true) or llow:find("code", 1, true)
-                            or llow:find("answer", 1, true) or llow:find("sum", 1, true)
-                            or llow:find("total", 1, true) or llow:find("digit", 1, true)
-                            or llow:find("password", 1, true) or llow:find("safe", 1, true)
-                            or llow:find("lock", 1, true) or llow:find("riddle", 1, true)
-                            or llow:find("result", 1, true) or llow:find("value", 1, true)
-                            or llow:find("puzzle", 1, true) or llow:find("calc", 1, true)
-                            or llow:find("formula", 1, true) or llow:find("equation", 1, true)
+                        local hasMathKw = codeKw:find("ingredient", 1, true) or codeKw:find("code", 1, true)
+                            or codeKw:find("answer", 1, true) or codeKw:find("sum", 1, true)
+                            or codeKw:find("total", 1, true) or codeKw:find("digit", 1, true)
+                            or codeKw:find("password", 1, true) or codeKw:find("safe", 1, true)
+                            or codeKw:find("lock", 1, true) or codeKw:find("riddle", 1, true)
+                            or codeKw:find("result", 1, true) or codeKw:find("value", 1, true)
+                            or codeKw:find("puzzle", 1, true) or codeKw:find("calc", 1, true)
+                            or codeKw:find("formula", 1, true) or codeKw:find("equation", 1, true)
+                        -- v20.43.48: C2 - reject engine/FX/tween/UI math lines
+                        local rejectArith = codeKw:find("cframe", 1, true)
+                            or codeKw:find(".new(", 1, true)
+                            or codeKw:find("vector3", 1, true)
+                            or codeKw:find("vector2", 1, true)
+                            or codeKw:find("task.wait", 1, true)
+                            or codeKw:find("task.delay", 1, true)
+                            or codeKw:find("tween", 1, true)
+                            or codeKw:find("enum.renderpriority", 1, true)
+                            or codeKw:find("numbersequence", 1, true)
+                            or codeKw:find("colorsequence", 1, true)
+                            or codeKw:find("color3", 1, true)
+                            or codeKw:find("udim", 1, true)
+                            or codeKw:find("lerp(", 1, true)
+                            or codeKw:find(".volume", 1, true)
+                            or codeKw:find(".transparency", 1, true)
+                            or codeKw:find(".size", 1, true)
+                            or codeKw:find("layoutorder", 1, true)
+                            or codeKw:find("absoluteposition", 1, true)
+                            or codeKw:find("absolutesize", 1, true)
+                            or codeKw:find("os.clock", 1, true)
+                            or codeKw:find("ray.new", 1, true)
+                            or codeKw:find("motor6d", 1, true)
+                            or codeKw:find("particleemitter", 1, true)
+                            or codeKw:find("particlegui", 1, true)
+                            or codeKw:find("beam.", 1, true) or codeKw:find(".beam", 1, true)
+                            or codeKw:find("trail.", 1, true) or codeKw:find(".trail", 1, true)
+                            or codeKw:find("attachment.", 1, true) or codeKw:find(".attachment", 1, true)
+                            or codeKw:find("math.min", 1, true)
+                            or codeKw:find("math.max", 1, true)
+                            or codeKw:find("math.clamp", 1, true)
+                            or codeKw:find("cameracontroller", 1, true)
+                            or codeKw:find("camera.cframe", 1, true)
+                            or codeKw:find("camera.cameraoffset", 1, true)
+                            or codeKw:find("workspace.currentcamera", 1, true)
                         local exprs = {}
-                        for a, op, b in line:gmatch("(%d+%.?%d*)%s*([%-%+%*])%s*([%a_][%w_%.]*)") do
-                            exprs[#exprs + 1] = a .. " " .. op .. " " .. b
-                        end
-                        for a, op, b in line:gmatch("([%a_][%w_%.]*)%s*([%-%+%*])%s*(%d+%.?%d*)") do
-                            if #exprs < 6 then exprs[#exprs + 1] = a .. " " .. op .. " " .. b end
+                        if not rejectArith then
+                            for a, op, b in codeOnly:gmatch("(%d+%.?%d*)%s*([%-%+%*])%s*([%a_][%w_%.]*)") do
+                                exprs[#exprs + 1] = a .. " " .. op .. " " .. b
+                            end
+                            for a, op, b in codeOnly:gmatch("([%a_][%w_%.]*)%s*([%-%+%*])%s*(%d+%.?%d*)") do
+                                if #exprs < 6 then exprs[#exprs + 1] = a .. " " .. op .. " " .. b end
+                            end
                         end
                         for _, ex in ipairs(exprs) do
                             local sc = 2 + pathBonus
-                            if ex:find("99", 1, true) then sc = sc + 4 end
+                            -- token-bounded 99 only (u99 / 999 / 9999 no longer score)
+                            if hasWord(ex:lower(), "99") then sc = sc + 4 end
                             if hasMathKw then sc = sc + 2 end
                             if ex:find("%*") then sc = sc - 1 end
                             if sc >= 4 then addCand("arith", ex, sc, path, lineNo, trimmed) end
                         end
-                        if llow:find("os.date", 1, true)
-                           and (llow:find("%%m", 1, true) or llow:find("%%d", 1, true) or llow:find("%%y", 1, true)) then
-                            local fmt = line:match("os%.date%s*%(%s*[\"']([^\"']+)[\"']")
+                        if codeLow:find("os.date", 1, true)
+                           and (codeLow:find("%%m", 1, true) or codeLow:find("%%d", 1, true) or codeLow:find("%%y", 1, true)) then
+                            local fmt = codeOnly:match("os%.date%s*%(%s*[\"']([^\"']+)[\"']")
                             addCand("date-fmt", fmt or trimmed:sub(1, 80), 10, path, lineNo, trimmed)
-                        elseif llow:find("string.format", 1, true)
-                           and (llow:find("month", 1, true) or llow:find("day", 1, true) or llow:find("year", 1, true)) then
-                            local fmt = line:match("string%.format%s*%(%s*[\"']([^\"']+)[\"']")
+                        elseif codeLow:find("string.format", 1, true)
+                           and (hasWord(codeKw, "month") or hasWord(codeKw, "day") or hasWord(codeKw, "year")) then
+                            local fmt = codeOnly:match("string%.format%s*%(%s*[\"']([^\"']+)[\"']")
                             if fmt then addCand("date-fmt", fmt, 9, path, lineNo, trimmed) end
                         end
-                        if hasMathKw and (llow:find("month", 1, true) or llow:find("day", 1, true) or llow:find("year", 1, true)) then
+                        -- v20.43.48: word-boundary date tokens + reject engine math
+                        if hasMathKw and not rejectArith
+                           and (hasWord(codeKw, "month") or hasWord(codeKw, "day") or hasWord(codeKw, "year")) then
                             if #trimmed <= 120 then addCand("date-parts", trimmed, 5, path, lineNo, trimmed) end
                         end
-                        for lit in line:gmatch("[\"'](%d%d%d%d%d%d%d%d)[\"']") do
+                        for lit in codeOnly:gmatch("[\"'](%d%d%d%d%d%d%d%d)[\"']") do
                             local y, m, d = tonumber(lit:sub(1, 4)), tonumber(lit:sub(5, 6)), tonumber(lit:sub(7, 8))
                             local m2, d2, y2 = tonumber(lit:sub(1, 2)), tonumber(lit:sub(3, 4)), tonumber(lit:sub(5, 8))
                             local okYMD = y and y >= 1900 and y <= 2100 and m and m >= 1 and m <= 12 and d and d >= 1 and d <= 31
                             local okMDY = m2 and m2 >= 1 and m2 <= 12 and d2 and d2 >= 1 and d2 <= 31 and y2 and y2 >= 1900 and y2 <= 2100
                             if okYMD or okMDY then addCand("date-literal", lit, 7, path, lineNo, trimmed) end
                         end
-                        for lit in line:gmatch("[\"'](%d%d/%d%d/%d%d%d%d)[\"']") do
+                        for lit in codeOnly:gmatch("[\"'](%d%d/%d%d/%d%d%d%d)[\"']") do
                             addCand("date-literal", lit, 7, path, lineNo, trimmed)
                         end
                     end

@@ -353,6 +353,16 @@
                lastFullReport (Deep Analyze report) because net/state buffers are
                separate and only rendered by DUMP NET / DUMP STATE. Also keeps
                existing liveLog section when no lastFullReport. No other changes.
+    v20.43.40: (Claude-lane) extend v20.43.38 instrumentation into the
+               uninstrumented ~20s tier identified by @You's forced-LITE
+               Secret 52 run (TOTAL 22.5s, instrumented phases only ~2.5s).
+               Adds qie-cold (full QIE.coldInference pass), five sub-phases
+               inside coldInference (qie-static-trace, qie-questgraph,
+               qie-dormant, qie-worldscan, qie-worldhints), and report-emit
+               (final table.concat + writefile of the report). All wraps
+               pcall-guarded; coldInference wrap preserves original pcall
+               so error semantics unchanged. No new top-level locals.
+               No behavior change.
     v20.43.38: (Claude-lane) extend v20.43.34 per-phase timing to cover the
                actual hotspots so v20.43.37's 25s-on-89-scripts data point
                becomes a measurable breakdown instead of a guess. Adds
@@ -872,7 +882,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.43.39"
+local ANALYZER_VERSION = "v20.43.40"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -9404,12 +9414,40 @@ function CrossSourceLinker.build(cold, badgeName, badgeDesc)
 end
 
 function QIE.coldInference(badgeId, scripts, badgeDesc, badgeName)
-    local staticSites = StaticTrace.chain(badgeId, scripts or {})
-    QuestGraph.buildOnce(scripts or {})
-    local dormant = DormantContent.scan()
-    local world = WorldScan.gather({ maxEach = 60 })
+    -- v20.43.40: per-sub-phase timing for coldInference. Previous instrumentation
+    -- only showed HCP + workspace/gc; the ~20s of uninstrumented LITE work lives
+    -- here. Each wrap pcall-guarded for silent degrade on older trees.
+    local staticSites
+    if _baPhaseWrap then
+        staticSites = _baPhaseWrap("qie-static-trace", StaticTrace.chain, badgeId, scripts or {})
+    else
+        staticSites = StaticTrace.chain(badgeId, scripts or {})
+    end
+    if _baPhaseWrap then
+        _baPhaseWrap("qie-questgraph", QuestGraph.buildOnce, scripts or {})
+    else
+        QuestGraph.buildOnce(scripts or {})
+    end
+    local dormant
+    if _baPhaseWrap then
+        dormant = _baPhaseWrap("qie-dormant", DormantContent.scan)
+    else
+        dormant = DormantContent.scan()
+    end
+    local world
+    if _baPhaseWrap then
+        world = _baPhaseWrap("qie-worldscan", WorldScan.gather, { maxEach = 60 })
+    else
+        world = WorldScan.gather({ maxEach = 60 })
+    end
     local worldHints = {}
-    pcall(function() worldHints = WorldHintScanner.scan({ maxItems = 300 }) end)
+    pcall(function()
+        if _baPhaseWrap then
+            worldHints = _baPhaseWrap("qie-worldhints", WorldHintScanner.scan, { maxItems = 300 })
+        else
+            worldHints = WorldHintScanner.scan({ maxItems = 300 })
+        end
+    end)
 
     -- v20.17.6: server introspection bundle — leaks the server CAN'T hide.
     local server = {}
@@ -28311,7 +28349,16 @@ local function buildGui()
             local cold: any = {}
             if selected and selected.id then
                 setProgress(1, "cold inference: award-site trace + world scan...")
-                local ok_c, c = pcall(QIE.coldInference, selected.id, cachedScripts or {}, badgeDesc, badgeName)
+                -- v20.43.40: wrap the full coldInference pass. Outer pcall
+                -- preserves original error semantics; _baPhaseWrap's inner
+                -- pcall + re-raise is swallowed by the outer pcall just like
+                -- a direct error would have been.
+                local ok_c, c
+                if _baPhaseWrap then
+                    ok_c, c = pcall(_baPhaseWrap, "qie-cold", QIE.coldInference, selected.id, cachedScripts or {}, badgeDesc, badgeName)
+                else
+                    ok_c, c = pcall(QIE.coldInference, selected.id, cachedScripts or {}, badgeDesc, badgeName)
+                end
                 if ok_c and c then cold = c end
                 -- v20.25.0: hand the corroborated prereq hits to the linker so it
                 -- can contextualize the chain (name + quest type), not just "badge X".
@@ -29057,7 +29104,18 @@ local function buildGui()
                 end
             end
         end)
-        finish(table.concat(out, "\n"))
+        -- v20.43.40: time the final table.concat so we know the report-join
+        -- cost isn't the hidden tail of the 20s uninstrumented tier. The
+        -- timings are included in `out` BEFORE this concat, so they won't
+        -- show the concat's own time (that measures AFTER the format call);
+        -- the next run's timings block captures this one's concat cost.
+        local report
+        if _baPhaseWrap then
+            report = _baPhaseWrap("report-emit", table.concat, out, "\n")
+        else
+            report = table.concat(out, "\n")
+        end
+        finish(report)
     end
 
     analyzeBtn.MouseButton1Click:Connect(function()

@@ -353,6 +353,25 @@
                lastFullReport (Deep Analyze report) because net/state buffers are
                separate and only rendered by DUMP NET / DUMP STATE. Also keeps
                existing liveLog section when no lastFullReport. No other changes.
+    v20.43.51: (OpenCode-lane) hotfix follow-up to v20.43.50 (DeepSeek review):
+               - H3 scope narrowed: ReplicationWatchdog _rwIgnore no longer
+                 drops every player-character path wholesale; new global
+                 _baIsPlayerHeldNoise(full, name) ignores only held tool/weapon/
+                 VFX/cosmetic churn (keyword list + any descendant of a Tool
+                 class) plus explicit SurfaceBillboards/WallNameTag/
+                 LocalLocomotionRigs/OverheadGui/ESP overlay UI paths, so a
+                 plain quest item parented to a character can still appear in
+                 the raw log. NetCorr.flagStateAnchor uses the same narrower
+                 player-held filter instead of wholesale _baIsPlayerNoisePath.
+                 QIE causal promotion still filters player-path pairs and
+                 >500-count SRV_SPAWN/SRV_ATTR pairs - that cap is score/output
+                 promotion only; raw events are never dropped for count.
+               - H4 chat filter root-scoped: PlayerGui.Chat / StarterGui.Chat /
+                 RobloxGui.Chat / CoreGui.Chat subtrees + root-scoped BubbleChat
+                 only; generic chatframe/chatwindow/chatmodules substring
+                 matches removed so custom quest chat panels (e.g.
+                 PlayerGui.QuestChat.Frame) survive.
+               No new top-level locals.
     v20.43.50: (OpenCode-lane) H3 + H4 replication/UI noise filters (cycle-11):
                - H3 ReplicationWatchdog: _rwIgnore skips VFX classes
                  (ParticleEmitter/Beam/Trail/Attachment/Sparkles/Lightning/
@@ -1048,7 +1067,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.43.50"
+local ANALYZER_VERSION = "v20.43.51"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -7278,9 +7297,15 @@ function ReplicationWatchdog.start()
     local function _rwIgnore(d)
         local cls = d.ClassName
         if _RW_FX_CLASSES[cls] then return true end
+        -- v20.43.51: descendants of a Tool are player-held weapon/tool churn
+        if d:FindFirstAncestorOfClass("Tool") then return true end
         local okF, fname = pcall(function() return d:GetFullName() end)
         local full = (okF and type(fname) == "string") and fname:lower() or ""
-        if full ~= "" and (_baIsPlayerNoisePath(full)
+        if full ~= "" and (
+           full:find(".surfacebillboards", 1, true) or full:find(".wallnametag", 1, true)
+           or full:find("locallocomotionrigs", 1, true) or full:find("overheadgui", 1, true)
+           or full:find("_goldengiftesp", 1, true) or full:find("_esp_active", 1, true)
+           or _baIsPlayerHeldNoise(full, d.Name)
            or full:find(".tool.", 1, true) or full:find(".weapons.", 1, true)
            or full:find(".playertags", 1, true) or full:find(".rendered.", 1, true)
            or full:find(".bubbles.", 1, true) or full:find("floating island", 1, true)
@@ -7926,10 +7951,10 @@ function _isUiNoisePath(p)
         or p:sub(1, 14) == "playergui.chat."
         or p:find(".startergui.chat.", 1, true) ~= nil
         or p:sub(1, 15) == "startergui.chat."
-        or p:find("bubblechat", 1, true) ~= nil
-        or p:find("chatmodules", 1, true) ~= nil
-        or p:find("chatwindow", 1, true) ~= nil
-        or p:find("chatframe", 1, true) ~= nil
+        or p:find(".robloxgui.chat.", 1, true) ~= nil
+        or p:find(".coregui.chat.", 1, true) ~= nil
+        or p:find(".robloxgui.bubblechat", 1, true) ~= nil
+        or p:find(".coregui.bubblechat", 1, true) ~= nil
 end
 
 -- v20.43.47: C1 player-descendant filter widening (cycle-11 triage).
@@ -8024,6 +8049,24 @@ function _baIsPlayerInstance(inst)
         end
         p = p.Parent
         depth = depth + 1
+    end
+    return false
+end
+
+-- v20.43.51: narrower player-path filter for ReplicationWatchdog / NetCorr.
+-- A spawn/attr under a player character or Characters clone is ignored only
+-- when the path or name looks like held tool/weapon/VFX/cosmetic churn, so a
+-- plain quest item parented to a character can still appear in the raw log.
+function _baIsPlayerHeldNoise(full, name)
+    local f = tostring(full or ""):lower()
+    if f == "" then return false end
+    if not _baIsPlayerNoisePath(f) then return false end
+    local nm = tostring(name or ""):lower()
+    for _, w in ipairs({ "tool", "weapon", "dagger", "sword", "blade", "saber",
+        "gun", "firearm", "holster", "accessory", "vfx", "effect", "particle",
+        "trail", "beam", "aura", "sound", "animation", "outfit", "shirt",
+        "pants", "hair", "clothing", "weld", "motor", "handle", "root" }) do
+        if f:find(w, 1, true) or nm:find(w, 1, true) then return true end
     end
     return false
 end
@@ -12866,10 +12909,10 @@ do
                 or fullLow:sub(1, 14) == "playergui.chat."
                 or fullLow:find(".startergui.chat.", 1, true) ~= nil
                 or fullLow:sub(1, 15) == "startergui.chat."
-                or fullLow:find("bubblechat", 1, true) ~= nil
-                or fullLow:find("chatmodules", 1, true) ~= nil
-                or fullLow:find("chatwindow", 1, true) ~= nil
-                or fullLow:find("chatframe", 1, true) ~= nil
+                or fullLow:find(".robloxgui.chat.", 1, true) ~= nil
+                or fullLow:find(".coregui.chat.", 1, true) ~= nil
+                or fullLow:find(".robloxgui.bubblechat", 1, true) ~= nil
+                or fullLow:find(".coregui.bubblechat", 1, true) ~= nil
                 or fullLow:find(".character.", 1, true) ~= nil
                 or fullLow:find("nametag", 1, true) ~= nil
                 or fullLow:find("name tag", 1, true) ~= nil
@@ -22964,7 +23007,10 @@ local function buildGui()
                or dl:find(".playertags", 1, true) or dl:find(".rendered.", 1, true)
                or dl:find(".bubbles.", 1, true) or dl:find("floating island", 1, true)
                or dl:find("topincentive.display", 1, true)
-               or _baIsPlayerNoisePath(dl) then
+               or dl:find(".surfacebillboards", 1, true) or dl:find(".wallnametag", 1, true)
+               or dl:find("locallocomotionrigs", 1, true) or dl:find("overheadgui", 1, true)
+               or dl:find("_goldengiftesp", 1, true) or dl:find("_esp_active", 1, true)
+               or _baIsPlayerHeldNoise(dl, "") then
                 return
             end
         end

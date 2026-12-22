@@ -353,6 +353,24 @@
                lastFullReport (Deep Analyze report) because net/state buffers are
                separate and only rendered by DUMP NET / DUMP STATE. Also keeps
                existing liveLog section when no lastFullReport. No other changes.
+    v20.43.50: (OpenCode-lane) H3 + H4 replication/UI noise filters (cycle-11):
+               - H3 ReplicationWatchdog: _rwIgnore skips VFX classes
+                 (ParticleEmitter/Beam/Trail/Attachment/Sparkles/Lightning/
+                 Smoke/Fire/Explosion/Highlight), player-character paths, and
+                 Tool/Weapons/PlayerTags/Rendered/Bubbles/Floating Island/
+                 TopIncentive.Display paths; AttributeChanged hook drops
+                 _fx_ / _vfx_ / _streamable / ColorRole attributes.
+               - H3 NetCorr.flagStateAnchor: same VFX-attr / weapon / Rendered /
+                 Bubbles / PlayerTags / player-path filter for SRV_ATTR,
+                 SRV_SPAWN and PHYSICS_TRIGGER before logging.
+               - H3 QIE.strongestPairs + QIE.synthesize causal leads: skip
+                 player-path pairs and >500-count SRV_SPAWN/SRV_ATTR churn;
+                 score count magnitude capped at 500; live observation pairs
+                 with count > 500 are no longer promoted.
+               - H4 default Roblox chat UI: _isUiNoisePath + Hidden UI
+                 uiNoisePath skip PlayerGui.Chat./StarterGui.Chat./BubbleChat/
+                 ChatModules/ChatWindow/ChatFrame paths.
+               No new top-level locals.
     v20.43.49: (OpenCode-lane) C4 + H1 + H2 small-scope noise batch (cycle-11):
                - C4 collectible groups: _matchCollectibleKeyword skips decor /
                  display containers (*Display*, *Preview*, *Showcase*,
@@ -1030,7 +1048,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.43.49"
+local ANALYZER_VERSION = "v20.43.50"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -4594,10 +4612,23 @@ function QIE.strongestPairs(minCount, maxPairs, filterFn)
     maxPairs = maxPairs or 12
     local list = {}
     for _, rec in pairs(QIE.causal) do
-        if rec.count >= minCount and (not filterFn or filterFn(rec)) then
+        -- v20.43.50: H3 - player-path pairs and >500-count replication churn
+        -- (SRV_SPAWN/SRV_ATTR) are never promoted to leads; score magnitude
+        -- is capped at 500 so one noisy pair can't dominate the ranking.
+        local blobLow = (tostring(rec.pred or "") .. " " .. tostring(rec.curr or "")):lower()
+        local pk = tostring(rec.pred or ""):match("^([^|]+)") or ""
+        local ck = tostring(rec.curr or ""):match("^([^|]+)") or ""
+        local noisy = blobLow:find("|live.", 1, true) or blobLow:find(".characters.", 1, true)
+            or blobLow:find(".playertags", 1, true) or blobLow:find(".rendered.", 1, true)
+            or blobLow:find(".bubbles.", 1, true) or blobLow:find("floating island", 1, true)
+            or blobLow:find("topincentive.display", 1, true)
+        if rec.count > 500 and (pk == "SRV_SPAWN" or pk == "SRV_ATTR" or ck == "SRV_SPAWN" or ck == "SRV_ATTR") then
+            noisy = true
+        end
+        if not noisy and rec.count >= minCount and (not filterFn or filterFn(rec)) then
             rec.lagAvg = rec.lagSum / rec.count
             rec.lagSpread = rec.lagMax - rec.lagMin
-            rec.score = rec.count * 10 + (1 / (rec.lagAvg + 0.1)) * 3 - rec.lagSpread
+            rec.score = math.min(rec.count, 500) * 10 + (1 / (rec.lagAvg + 0.1)) * 3 - rec.lagSpread
             table.insert(list, rec)
         end
     end
@@ -7237,7 +7268,25 @@ function ReplicationWatchdog.start()
     local wired = 0
     -- v20.20.9: ignore UI/CoreGui/executor-ESP spawns. An ESP drawing hundreds
     -- of Highlight boxes used to generate thousands of SRV_SPAWN events.
+    -- v20.43.50: H3 - VFX/engine classes + weapon/UI replication churn are
+    -- not server-authoritative quest events.
+    local _RW_FX_CLASSES = {
+        ParticleEmitter = true, Beam = true, Trail = true, Attachment = true,
+        Sparkles = true, Lightning = true, Smoke = true, Fire = true,
+        Explosion = true, Highlight = true,
+    }
     local function _rwIgnore(d)
+        local cls = d.ClassName
+        if _RW_FX_CLASSES[cls] then return true end
+        local okF, fname = pcall(function() return d:GetFullName() end)
+        local full = (okF and type(fname) == "string") and fname:lower() or ""
+        if full ~= "" and (_baIsPlayerNoisePath(full)
+           or full:find(".tool.", 1, true) or full:find(".weapons.", 1, true)
+           or full:find(".playertags", 1, true) or full:find(".rendered.", 1, true)
+           or full:find(".bubbles.", 1, true) or full:find("floating island", 1, true)
+           or full:find("topincentive.display", 1, true)) then
+            return true
+        end
         local p = d
         local depth = 0
         while p and p ~= game and depth < 10 do
@@ -7266,7 +7315,6 @@ function ReplicationWatchdog.start()
         local n = tostring(d.Name or ""):lower()
         if n == "esp" or n == "_esp_active" or n:find("esphighlight", 1, true)
            or n:find("_esp_", 1, true) then return true end
-        local full = tostring(d:GetFullName()):lower()
         return full:find(".esp.", 1, true) ~= nil
             or full:find("_esp_", 1, true) ~= nil
     end
@@ -7291,6 +7339,13 @@ function ReplicationWatchdog.start()
     local function hookInstance(inst)
         local ok, c = pcall(function()
             return inst.AttributeChanged:Connect(function(attr)
+                -- v20.43.50: H3 - VFX/engine authored attributes are not quest state
+                local aLow = tostring(attr or ""):lower()
+                if aLow:find("_fx_", 1, true) or aLow:find("_vfx_", 1, true)
+                   or aLow == "_streamable" or aLow == "streamable"
+                   or aLow == "colorrole" then
+                    return
+                end
                 local val
                 pcall(function() val = inst:GetAttribute(attr) end)
                 local entry = {
@@ -7865,6 +7920,16 @@ function _isUiNoisePath(p)
         or p:find("timeplayedlb", 1, true) ~= nil
         or p:find("donationboard", 1, true) ~= nil
         or p:find("live_donation", 1, true) ~= nil
+        -- v20.43.50: H4 - default Roblox chat UI/core chat modules are never
+        -- map signs or clues (PlayerGui.Chat.Frame..., BubbleChat, ChatModules)
+        or p:find(".playergui.chat.", 1, true) ~= nil
+        or p:sub(1, 14) == "playergui.chat."
+        or p:find(".startergui.chat.", 1, true) ~= nil
+        or p:sub(1, 15) == "startergui.chat."
+        or p:find("bubblechat", 1, true) ~= nil
+        or p:find("chatmodules", 1, true) ~= nil
+        or p:find("chatwindow", 1, true) ~= nil
+        or p:find("chatframe", 1, true) ~= nil
 end
 
 -- v20.43.47: C1 player-descendant filter widening (cycle-11 triage).
@@ -9311,7 +9376,22 @@ function CrossSourceLinker.build(cold, badgeName, badgeDesc)
         -- clocks) correlate with everything and are never the quest step.
         local noisePair = pred:find("CollectionBookData", 1, true) or curr:find("CollectionBookData", 1, true)
             or pred:find("Timestop", 1, true) or curr:find("Timestop", 1, true)
-        if not noisePair and (th > 0 or (rec.count or 0) >= 3) then
+        -- v20.43.50: H3 - never promote player-path pairs or >500-count
+        -- SRV_SPAWN/SRV_ATTR churn to high-confidence leads.
+        do
+            local blobLow = (pred .. " " .. curr):lower()
+            if blobLow:find("|live.", 1, true) or blobLow:find(".characters.", 1, true)
+               or blobLow:find(".playertags", 1, true) or blobLow:find(".rendered.", 1, true)
+               or blobLow:find(".bubbles.", 1, true) or blobLow:find("floating island", 1, true)
+               or blobLow:find("topincentive.display", 1, true) then
+                noisePair = true
+            end
+            if (rec.count or 0) > 500 and (pred:find("^SRV_SPAWN|") or pred:find("^SRV_ATTR|")
+               or curr:find("^SRV_SPAWN|") or curr:find("^SRV_ATTR|")) then
+                noisePair = true
+            end
+        end
+        if not noisePair and (th > 0 or (rec.count or 0) >= 3 and (rec.count or 0) <= 500) then
             local lead = newLead(string.format(
                 "Observed %s → %s ×%d. Reproduce it: do the first action and watch the second.",
                 pred:sub(1, 45), curr:sub(1, 45), rec.count or 0),
@@ -12781,6 +12861,15 @@ do
         }
         local function uiNoisePath(fullLow)
             return _baIsPlayerNoisePath(fullLow)
+                -- v20.43.50: H4 - default Roblox chat UI / core chat modules
+                or fullLow:find(".playergui.chat.", 1, true) ~= nil
+                or fullLow:sub(1, 14) == "playergui.chat."
+                or fullLow:find(".startergui.chat.", 1, true) ~= nil
+                or fullLow:sub(1, 15) == "startergui.chat."
+                or fullLow:find("bubblechat", 1, true) ~= nil
+                or fullLow:find("chatmodules", 1, true) ~= nil
+                or fullLow:find("chatwindow", 1, true) ~= nil
+                or fullLow:find("chatframe", 1, true) ~= nil
                 or fullLow:find(".character.", 1, true) ~= nil
                 or fullLow:find("nametag", 1, true) ~= nil
                 or fullLow:find("name tag", 1, true) ~= nil
@@ -22864,6 +22953,21 @@ local function buildGui()
     function NetCorr.flagStateAnchor(reason, detail)
         -- v20.43.41: never log VISUAL_CHANGE (animated light/color churn).
         if reason == "VISUAL_CHANGE" then return end
+        -- v20.43.50: H3 - VFX/engine attrs, weapon/Tool paths, Rendered/Bubbles/
+        -- PlayerTags/Floating-Island/TopIncentive churn and player-character
+        -- paths are not server-authoritative quest anchors.
+        if reason == "SRV_ATTR" or reason == "SRV_SPAWN" or reason == "PHYSICS_TRIGGER" then
+            local dl = tostring(detail or ""):lower()
+            if dl:find("_fx_", 1, true) or dl:find("_vfx_", 1, true)
+               or dl:find("_streamable", 1, true) or dl:find("colorrole", 1, true)
+               or dl:find(".tool.", 1, true) or dl:find(".weapons.", 1, true)
+               or dl:find(".playertags", 1, true) or dl:find(".rendered.", 1, true)
+               or dl:find(".bubbles.", 1, true) or dl:find("floating island", 1, true)
+               or dl:find("topincentive.display", 1, true)
+               or _baIsPlayerNoisePath(dl) then
+                return
+            end
+        end
         -- v18.8 noise filter
         local now = os.clock()
 

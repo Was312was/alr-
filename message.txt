@@ -353,6 +353,12 @@
                lastFullReport (Deep Analyze report) because net/state buffers are
                separate and only rendered by DUMP NET / DUMP STATE. Also keeps
                existing liveLog section when no lastFullReport. No other changes.
+    v20.43.42: narrow hookVisuals decor light filter per Claude review nit #1:
+               dropped bare "podium" substring (legit quest award podiums exist in
+               Giftsplosion/BGS/RPG/UBG); now skips only credits/donationroom/
+               ambient stages and podium+background lights. Note (nit #2): Color3
+               delta threshold 0.20 + 1s throttle may drop slow color-coded puzzle
+               sequences; lower threshold/place override if such a retest shows up.
     v20.43.41: noise-flood + lag fix (OpenCode-lane; user pick #1+#3).
                VISUAL_CHANGE churn from animated decor lights was flooding
                SignalCluster events + NetCorr anchor log (Podium1 SpotLight 800+
@@ -893,7 +899,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.43.41"
+local ANALYZER_VERSION = "v20.43.42"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -2706,9 +2712,13 @@ function SignalCluster.hookVisuals()
                         -- SpotLights here spammed VISUAL_CHANGE + bogged the
                         -- phone); only gameplay-ish nearby lights are hooked.
                         local lp = ch:GetFullName():lower()
-                        local decor = lp:find("podium", 1, true) or lp:find("credits", 1, true)
-                            or lp:find("background", 1, true) or lp:find("ambient", 1, true)
-                            or lp:find("donationroom", 1, true)
+                        -- v20.43.42 (Claude review nit #1): do NOT filter bare
+                        -- "podium" - quest games use podium lights as legit award
+                        -- sites. Only skip credits/donation/ambient stages and
+                        -- podium-background lights (decor).
+                        local decor = lp:find("credits", 1, true) or lp:find("donationroom", 1, true)
+                            or lp:find("ambient", 1, true)
+                            or (lp:find("background", 1, true) and lp:find("podium", 1, true))
                         if not decor then
                             attachLight(ch, ch:GetFullName())
                         end

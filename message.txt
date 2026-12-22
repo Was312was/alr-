@@ -353,6 +353,33 @@
                lastFullReport (Deep Analyze report) because net/state buffers are
                separate and only rendered by DUMP NET / DUMP STATE. Also keeps
                existing liveLog section when no lastFullReport. No other changes.
+    v20.43.47: (OpenCode-lane) C1 player-descendant filter widening (cycle-11
+               triage; 7/7 retest crosscut). New globals _baIsPlayerNoisePath and
+               _baIsPlayerInstance (no top-level locals):
+               - path classifier: ESP overlays (_goldengiftesp/_esp_active/__gr_/
+                 coords_esp); Characters / LocalLocomotionRigs / PlayerCharacters
+                 / R15Characters segments; Players.<known player>.Character
+                 (value-checked via Players:GetPlayers, never wildcard);
+                 SurfaceBillboards / WallNameTag / NameTag / NameTagGui /
+                 OverheadGui segments; five distinctive plot owner fields
+                 (OwnerName/OwnerHeadshot/OwnerUserId/MuseumOwnerTag/
+                 OwnerDisplayName) only under a Plots segment (bare Owner
+                 excluded); Workspace.<known player>. Delimiter-bounded segments
+                 so CharacterCreation/CharacterSelect UIs survive.
+               - instance helper: PlayerCharacter tag fast path (O(1)), path
+                 classifier, then bounded 8-level Model-ancestor walk for
+                 GetPlayerFromCharacter / PlayerCharacter tag.
+               Call sites: _isWorldTextNoise + _gatherGuiText + WorldHintScanner
+               (name-code C, attribute D, value-instance E guards); _isCharacterNoise
+               delegates to path classifier; scanInvisibleItems; HCP objcoord
+               hcpObjNoisePath (+ symbol surfaces via shared helper); HCP
+               quest-clue prompts/clicks skip player instances; HCP uiHits filter;
+               Hidden UI uiNoisePath; _detectCollectibleGroups skips Humanoid rigs
+               + player instances; scanStartCandidates _isCharInst widened +
+               _TAG_NOISE playercharacter; WorldScan.gather skips player-instance
+               prompts/clickers/seats and PlayerCharacter-tagged models in
+               suspiciousParts. scanStateGates deliberately untouched
+               (player-owned state gates remain signal). No new top-level locals.
     v20.43.46: (OpenCode-lane) hotfix follow-up to v20.43.45 (DeepSeek review
                nit): generic "Admin"/"Admins"/"ModerateGui" path segments in
                _baIsAdminUiPath now match only under a UI root (delimiter-
@@ -954,7 +981,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.43.46"
+local ANALYZER_VERSION = "v20.43.47"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -5917,7 +5944,7 @@ function WorldScan.gather(opts)
     pcall(function()
         for _, d in ipairs(wsDesc) do
             if (os.clock() - t0) > 10 then break end
-            if d:IsA("ProximityPrompt") and #out.prompts < maxEach then
+            if d:IsA("ProximityPrompt") and #out.prompts < maxEach and not _baIsPlayerInstance(d) then
                 local ppos
                 pcall(function()
                     local p = d.Parent
@@ -5933,7 +5960,7 @@ function WorldScan.gather(opts)
                     range = d.MaxActivationDistance,
                     pos = ppos,
                 })
-            elseif d:IsA("ClickDetector") and #out.clickers < maxEach then
+            elseif d:IsA("ClickDetector") and #out.clickers < maxEach and not _baIsPlayerInstance(d) then
                 local cpos
                 pcall(function()
                     local p = d.Parent
@@ -5945,7 +5972,7 @@ function WorldScan.gather(opts)
                     dist = d.MaxActivationDistance,
                     pos = cpos,
                 })
-            elseif (d:IsA("Seat") or d:IsA("VehicleSeat")) and #out.seats < maxEach then
+            elseif (d:IsA("Seat") or d:IsA("VehicleSeat")) and #out.seats < maxEach and not _baIsPlayerInstance(d) then
                 table.insert(out.seats, {
                     path = d:GetFullName(), class = d.ClassName,
                 })
@@ -5956,6 +5983,11 @@ function WorldScan.gather(opts)
                 local m = _containsAny(nameL, QUESTY_NOUNS, d.Name)
                 local isRig = RIG_PART_NAMES[nameL]
                     or (model and model:FindFirstChildOfClass("Humanoid") ~= nil)
+                -- v20.43.47: C1 - player-clone models tagged PlayerCharacter
+                if not plr and not isRig and model then
+                    local okTag, ptag = pcall(function() return CollectionService:HasTag(model, "PlayerCharacter") end)
+                    if okTag and ptag then plr = true end
+                end
                 if plr or isRig then
                     -- player/NPC rig limbs are not quest surfaces
                 elseif m then
@@ -7786,6 +7818,102 @@ function _isUiNoisePath(p)
         or p:find("live_donation", 1, true) ~= nil
 end
 
+-- v20.43.47: C1 player-descendant filter widening (cycle-11 triage).
+-- Path-string classifier (global; no top-level locals). Delimiter-bounded dot
+-- segment checks so UIs like CharacterCreation / CharacterSelect / BadgeAdmin
+-- survive. Catches: user ESP overlays, Characters / LocalLocomotionRigs /
+-- PlayerCharacters containers, Players.<name>.Character, SurfaceBillboards /
+-- WallNameTag / NameTag / OverheadGui, plot owner fields under a Plots
+-- segment, and direct Workspace.<knownPlayer> character models.
+_baPlayerNamesCache = {}
+_baPlayerNamesAt = 0
+function _baRefreshPlayerNames()
+    if _baPlayerNamesAt > 0 and (os.clock() - _baPlayerNamesAt) < 1 then
+        return _baPlayerNamesCache
+    end
+    local t = {}
+    pcall(function()
+        for _, pl in ipairs(Players:GetPlayers()) do
+            t[pl.Name:lower()] = true
+        end
+        if LocalPlayer then t[LocalPlayer.Name:lower()] = true end
+    end)
+    _baPlayerNamesCache = t
+    _baPlayerNamesAt = os.clock()
+    return t
+end
+
+function _baIsPlayerNoisePath(fullPath)
+    local lp = tostring(fullPath or ""):lower()
+    if lp == "" then return false end
+    if lp:find("_goldengiftesp", 1, true) or lp:find("_esp_active", 1, true)
+       or lp:find("__gr_", 1, true) or lp:find("coords_esp", 1, true) then
+        return true
+    end
+    local segs = {}
+    for s in lp:gmatch("[^%.]+") do segs[#segs + 1] = s end
+    local hasPlot = false
+    for i, seg in ipairs(segs) do
+        if seg == "characters" or seg == "locallocomotionrigs"
+           or seg == "playercharacters" or seg == "r15characters" then
+            return true
+        end
+        if seg == "surfacebillboards" or seg == "wallnametag"
+           or seg == "nametag" or seg == "nametaggui"
+           or seg == "overheadgui" then
+            return true
+        end
+        if seg == "players" and segs[i + 2] == "character" then
+            -- value check: only a KNOWN current player name (never wildcard)
+            if _baRefreshPlayerNames()[segs[i + 1]] then return true end
+        end
+        if seg == "_plots" or seg == "plots" then hasPlot = true end
+    end
+    if hasPlot then
+        -- five distinctive owner fields only (bare "Owner" excluded unless a
+        -- player-name/UserId value match is available at the caller).
+        for _, seg in ipairs(segs) do
+            local comp = seg:gsub("[^%w]", "")
+            if comp == "ownername" or comp == "ownerheadshot"
+               or comp == "owneruserid" or comp == "museumownertag"
+               or comp == "ownerdisplayname" then
+                return true
+            end
+        end
+    end
+    if segs[1] == "workspace" and segs[2] and _baRefreshPlayerNames()[segs[2]] then
+        return true
+    end
+    return false
+end
+
+-- Instance-aware player filter: path segments + Model-ancestor walk for
+-- official Player.Character models and CollectionService "PlayerCharacter"
+-- tags. Only models pay the pcall/tag cost (cheap on BaseParts/UI).
+function _baIsPlayerInstance(inst)
+    if not inst then return true end
+    -- fast path 1: collection tag on the instance itself (O(1))
+    local okT0, tagged0 = pcall(function() return CollectionService:HasTag(inst, "PlayerCharacter") end)
+    if okT0 and tagged0 then return true end
+    -- fast path 2: delimiter-bounded path classifier
+    local okF, fp = pcall(function() return inst:GetFullName() end)
+    if okF and type(fp) == "string" and _baIsPlayerNoisePath(fp) then return true end
+    -- fallback: bounded Model-ancestor walk (max 8 levels; tag O(1))
+    local p, depth = inst, 0
+    while p and p ~= game and depth < 8 do
+        local okM, isModel = pcall(function() return p:IsA("Model") end)
+        if okM and isModel then
+            local okP, plr = pcall(function() return Players:GetPlayerFromCharacter(p) end)
+            if okP and plr then return true end
+            local okT, tagged = pcall(function() return CollectionService:HasTag(p, "PlayerCharacter") end)
+            if okT and tagged then return true end
+        end
+        p = p.Parent
+        depth = depth + 1
+    end
+    return false
+end
+
 -- v20.24.0: WORLD TEXT EXTRACTOR -------------------------------------------
 -- Reads every rendered string on a world surface and the world position of
 -- the part it is drawn on. Unlike gui-text (which only keeps code-shaped
@@ -7834,6 +7962,9 @@ function _isWorldTextNoise(txt, where)
     if #t < 1 or #t > WORLD_TEXT_MAX_LEN then return true end
     local w = tostring(where or ""):lower()
     if _isUiNoisePath(w) then return true end
+    -- v20.43.47: C1 player-descendant path filter (Characters clones,
+    -- SurfaceBillboards, WallNameTag, Players.*.Character, ESP overlays, ...).
+    if _baIsPlayerNoisePath(w) then return true end
     -- v20.41.3: analyzer/ESP overlay labels ("TriggerPart" in __gr_coord_esp)
     -- are UI annotations, not rendered map signs.
     if w:find("__gr_coord_esp", 1, true) or w:find("_esp_active", 1, true)
@@ -7862,6 +7993,7 @@ function _gatherGuiText(gui, acc, parentPath)
     local gfn = gui:GetFullName()
     if _isUiNoisePath(gfn) then return end
     local gfl = gfn:lower()
+    if _baIsPlayerNoisePath(gfl) then return end
     if gfl:find("__gr_coord_esp", 1, true) or gfl:find("_esp_active", 1, true)
        or gfl:find("coords_esp", 1, true) then return end
     local ok_descs, descs = true, safeDescendants(gui, 1500, 0.4)
@@ -7997,6 +8129,8 @@ function WorldHintScanner.scan(opts)
                         for _, seg in ipairs(UGC_PATH_NOISE) do
                             if lp:find(seg, 1, true) then ugc = true; break end
                         end
+                        -- v20.43.47: C1 player-clone names are not map codes
+                        if not ugc and _baIsPlayerNoisePath(lp) then ugc = true end
                         if not ugc then
                             push({
                                 kind = "name-code", shape = shape, name = d.Name,
@@ -8038,11 +8172,14 @@ function WorldHintScanner.scan(opts)
                             if (isQuestKey or shape) and not IDENTITY_ATTR[kLow]
                                and not NON_CODE_ATTRS[kLow] and not engineAttr
                                and not isAssetGuid then
-                                push({
-                                    kind = "attribute", attr = tostring(k):sub(1, 40),
-                                    value = vStr:sub(1, 120), shape = shape,
-                                    where = d:GetFullName(),
-                                })
+                                local attrWhere = d:GetFullName()
+                                if not _baIsPlayerNoisePath(attrWhere) then
+                                    push({
+                                        kind = "attribute", attr = tostring(k):sub(1, 40),
+                                        value = vStr:sub(1, 120), shape = shape,
+                                        where = attrWhere,
+                                    })
+                                end
                             end
                         end
                     end
@@ -8070,11 +8207,14 @@ function WorldHintScanner.scan(opts)
                         local isAssetGuid = vStr:match("^%x+%-%x+%-%x+%-%x+%-%x+$") ~= nil
                             or (#vStr == 32 and vStr:match("^%x+$") ~= nil)
                         if (shape or isQuestKey) and not statNoise and not isAssetGuid then
-                            push({
-                                kind = "value-instance", class = cls,
-                                name = d.Name, value = vStr:sub(1, 120), shape = shape,
-                                where = d:GetFullName(),
-                            })
+                            local valWhere = d:GetFullName()
+                            if not _baIsPlayerNoisePath(valWhere) then
+                                push({
+                                    kind = "value-instance", class = cls,
+                                    name = d.Name, value = vStr:sub(1, 120), shape = shape,
+                                    where = valWhere,
+                                })
+                            end
                         end
                     end
                 end
@@ -12591,7 +12731,8 @@ do
             cloud = true, mountain = true, diamond = true, clover = true,
         }
         local function uiNoisePath(fullLow)
-            return fullLow:find(".character.", 1, true) ~= nil
+            return _baIsPlayerNoisePath(fullLow)
+                or fullLow:find(".character.", 1, true) ~= nil
                 or fullLow:find("nametag", 1, true) ~= nil
                 or fullLow:find("name tag", 1, true) ~= nil
                 or fullLow:find("overhead", 1, true) ~= nil
@@ -13043,7 +13184,9 @@ do
         -- [A] NPC / dialogue / interaction prompts in Workspace
         for _, d in ipairs(hcpSafeDescendants(workspace, 5000, 0.45)) do
             if (os.clock() - t0) > DEADLINE or cancelled() then break end
-            if d:IsA("ProximityPrompt") then
+            if (d:IsA("ProximityPrompt") or d:IsA("ClickDetector")) and _baIsPlayerInstance(d) then
+                -- v20.43.47: C1 player-character prompts/clicks (VIEW PROFILE...) skipped
+            elseif d:IsA("ProximityPrompt") then
                 local action, obj = "", ""
                 pcall(function() action = tostring(d.ActionText or ""); obj = tostring(d.ObjectText or "") end)
                 local parent = d.Parent
@@ -13129,8 +13272,7 @@ do
                                 local full = d:GetFullName()
                                 local fullLow = full:lower()
                                 if not fullLow:find("badgeanalyzer", 1, true)
-                                   and not fullLow:find(".character.", 1, true)
-                                   and not fullLow:find("nametag", 1, true) then
+                                   and not _baIsPlayerNoisePath(fullLow) then
                                     local key = t:lower()
                                     if not seenTxt[key] then
                                         local score, hits = hcpQuestClueScore(t)
@@ -14016,7 +14158,8 @@ do
         "plush", "book", "scroll", "gem", "star", "crate",
     }
     local function hcpObjNoisePath(lp)
-        return lp:find(".character.", 1, true) ~= nil
+        return _baIsPlayerNoisePath(lp)
+            or lp:find(".character.", 1, true) ~= nil
             or lp:find("badgeanalyzer", 1, true) ~= nil
             or lp:find("nametag", 1, true) ~= nil
             or lp:find("interior", 1, true) ~= nil
@@ -16382,6 +16525,9 @@ local _CHARACTER_NOISE_TAILS = {
 }
 function _isCharacterNoise(fullPath)
     local lp = fullPath:lower()
+    -- v20.43.47: C1 player-descendant path filter (Characters clones, player
+    -- characters, SurfaceBillboards/WallNameTag, ESP overlays, plot owners...)
+    if _baIsPlayerNoisePath(lp) then return true end
     -- any explicit noise pattern
     for _, pat in ipairs(_CHARACTER_NOISE_PATTERNS) do
         if lp:find(pat, 1, true) then return true end
@@ -16722,6 +16868,8 @@ function scanInvisibleItems(cancelled)
                and not _isVehicleNoise(d:GetFullName())
                and not RIG_PART_NAMES[nm]
                and not _GENERIC_PART_NAMES[nm] and #nm > 2
+               -- v20.43.47: C1 player clones (PlayerCharacter tag / Characters)
+               and not _baIsPlayerInstance(d)
                and d:FindFirstChildOfClass("ProximityPrompt") == nil
                and d:FindFirstChildOfClass("ClickDetector") == nil then
                 local path = fullLower
@@ -20888,7 +21036,14 @@ local function buildGui()
             if (d:IsA("Folder") or d:IsA("Model")) and not seenContainers[d] then
                 -- v20.8.10 FIX #35: token-match, not substring-match
                 local matchedPattern = _matchCollectibleKeyword(d.Name)
+                -- v20.43.47: C1 - player/NPC rigs (Humanoid models, tagged
+                -- PlayerCharacter clones, Characters.<player>) are not collectibles
+                local isRigContainer = false
                 if matchedPattern then
+                    local okH, hum = pcall(function() return d:FindFirstChildOfClass("Humanoid") ~= nil end)
+                    isRigContainer = (okH and hum) or _baIsPlayerInstance(d)
+                end
+                if matchedPattern and not isRigContainer then
                     local children = d:GetChildren()
                     if #children >= 2 and #children <= 50 then
                         -- homogeneity check
@@ -25230,6 +25385,10 @@ local function buildGui()
         local t0 = os.clock()
         local function add(inst, kind, score, detail, tag)
             if #cands >= MAX_C then return end
+            -- v20.43.47: C1 - player clones (PlayerCharacter tag, Characters.<player>,
+            -- Workspace.<player>, SurfaceBillboards, ESP overlays) are not quest starts.
+            -- Checked HERE (bounded MAX_C candidates), not per workspace descendant.
+            if _baIsPlayerInstance(inst) then return end
             local key = inst:GetFullName()
             if seen[key] then return end
             seen[key] = true
@@ -25383,6 +25542,8 @@ local function buildGui()
             interiorspecificfurnitureblocker = true, vehicleblocker = true,
             preferredpath = true, hasstreamingid = true, redtree2 = true,
             default = true, nonewwelds = true,
+            -- v20.43.47: confirmed shooter-report player-clone tag
+            playercharacter = true,
         }
         local tagList = {}
         for tag, insts in pairs(tagMap) do

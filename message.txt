@@ -353,6 +353,16 @@
                lastFullReport (Deep Analyze report) because net/state buffers are
                separate and only rendered by DUMP NET / DUMP STATE. Also keeps
                existing liveLog section when no lastFullReport. No other changes.
+    v20.43.46: (OpenCode-lane) hotfix follow-up to v20.43.45 (DeepSeek review
+               nit): generic "Admin"/"Admins"/"ModerateGui" path segments in
+               _baIsAdminUiPath now match only under a UI root (delimiter-
+               bounded PlayerGui / StarterGui / CoreGui segment), so a world
+               folder like Workspace.Plot.Admin or PlayerGui.Shop.Admin (in-game
+               "Admin" role signage) is never treated as an admin console.
+               Distinctive framework tokens (HDAdmin / HD Admin, AdminPanel,
+               AdminGui, AdminMenu, AdminConsole, DevConsole, ModerationPanel,
+               Cmdr, Adonis, SimpleAdmin, Kohl, CmdBar, MenuTemplates) still
+               match anywhere. No new top-level locals; no other change.
     v20.43.45: (OpenCode-lane) CommandBox / HDAdmin noise fixes (cycle-11
                noise queue + Puzzle 2 report):
                (a) new global _baIsAdminUiPath(path): admin-framework detection
@@ -944,7 +954,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.43.45"
+local ANALYZER_VERSION = "v20.43.46"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -2290,9 +2300,17 @@ end
 function _baIsAdminUiPath(path)
     local p = tostring(path or ""):lower()
     local HD = "hd" .. "admin"
+    -- v20.43.46: generic Admin/Admins/ModerateGui segments only count inside a
+    -- UI root (delimiter-bounded PlayerGui/StarterGui/CoreGui), never world or
+    -- gameplay folders like Workspace.Plot.Admin.
+    local isUiRoot = p:find("%.playergui%.") ~= nil or p:find("%.playergui$") ~= nil
+        or p:find("%.startergui%.") ~= nil or p:find("%.startergui$") ~= nil
+        or p:find("%.coregui%.") ~= nil or p:find("%.coregui$") ~= nil
+        or p:sub(1, 10) == "playergui." or p:sub(1, 11) == "startergui."
+        or p:sub(1, 8) == "coregui."
     for seg in p:gmatch("[^%.]+") do
         local comp = seg:gsub("[^%w]", "")
-        if comp == "admin" or comp == "admins" or comp == "moderategui"
+        if (isUiRoot and (comp == "admin" or comp == "admins" or comp == "moderategui"))
            or comp:find(HD, 1, true)
            or comp:find("adminpanel", 1, true)
            or comp:find("admingui", 1, true)

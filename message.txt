@@ -353,6 +353,16 @@
                lastFullReport (Deep Analyze report) because net/state buffers are
                separate and only rendered by DUMP NET / DUMP STATE. Also keeps
                existing liveLog section when no lastFullReport. No other changes.
+    v20.43.55: (OpenCode-lane) SPAWN WATCH built like NET CORRELATOR / WATCH
+               STATE (button-wise, per user request): same hidden-color idle
+               style, red stop state ("STOP SPAWN WATCH"), explanatory start
+               panel, no auto-refresh loop; paired new DUMP SPAWNS button
+               (global _baSpawnDumpBtn, overflow row) printing the captured
+               spawn log (last 50) without stopping - mirrors DUMP NET / DUMP
+               STATE. Stop shows count + hint to dump; arm starts
+               ReplicationWatchdog if inactive + _G.BA_SPAWN_WATCH=true, stop
+               sets _G.BA_SPAWN_WATCH=false. Read-only, zero auto-action.
+               No new top-level locals (dump button stored in a global).
     v20.43.54: (OpenCode-lane) hotfix follow-up to v20.43.53 (DeepSeek review):
                (1) report START RECON section D text no longer tells the user to
                press the retired START RECON button; it now says the button was
@@ -1116,7 +1126,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.43.54"
+local ANALYZER_VERSION = "v20.43.55"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -7341,6 +7351,7 @@ _baSpawnWatchLog = {}
 _baSpawnWatchSeen = {}
 _baSpawnBtnWatchOn = false
 _baSpawnBtnGen = 0
+_baSpawnDumpBtn = nil
 -- v20.43.52 (DeepSeek review): ONE shared quest-keyword token list, also used
 -- by the H2 origin-override check in scanInvisibleItems.
 _baQuestKeywordTokens = {
@@ -18431,15 +18442,16 @@ local function buildGui()
     local stateBtn   = makeAction("👁 WATCH STATE", 120, C.hidden)      -- state watcher toggle
     local netBtn     = makeAction("🌐 NET CORRELATOR", 140, C.hidden)   -- net log toggle
     local netDumpBtn = makeAction("📡 DUMP NET", 100, C.panel3)         -- dump without stopping
+    _baSpawnDumpBtn = makeAction("DUMP SPAWNS", 110, C.panel3)     -- v20.43.55 dump spawn log without stopping
     local stateDumpBtn = makeAction("📊 DUMP STATE", 110, C.panel3)     -- dump without stopping
     local coordBtn   = makeAction("📍 ESP COORDS", 100, C.good)
     local touchBtn   = makeAction("🔍 TOUCH ANCHORS", 110, C.good)
-    local reconBtn   = makeAction("SPAWN WATCH", 130, C.good)       -- A-D hidden-start pipeline
+    local reconBtn   = makeAction("SPAWN WATCH", 130, C.hidden)      -- v20.43.55 live spawn watch toggle (read-only)
     local searchBtn  = makeAction("🔎 SCRIPT SEARCH", 130, C.panel3)    -- find a literal across scripts
 
     -- v18.5: collapse the overflow row by default
     local OVERFLOW = {espBtn, fuzzBtn, stateBtn, netBtn, netDumpBtn,
-        stateDumpBtn, coordBtn, touchBtn, reconBtn, searchBtn}
+        _baSpawnDumpBtn, stateDumpBtn, coordBtn, touchBtn, reconBtn, searchBtn}
     local overflowOpen = false
     for _, b in ipairs(OVERFLOW) do b.Visible = false end
     moreBtn.MouseButton1Click:Connect(function()
@@ -30473,78 +30485,67 @@ local function buildGui()
     -- ========================================================================
     reconBtn.MouseButton1Click:Connect(function()
         pcall(function() switchTab(tabOverview) end)
-        -- v20.43.53: repurposed button - toggles the read-only DescendantAdded
-        -- live spawn watcher (no auto-action; you move/click manually). The
-        -- static HIDDEN START RECON text still ships in Deep Analyze reports.
-        if not _baSpawnBtnWatchOn then
-            _baSpawnBtnWatchOn = true
-            -- v20.43.54: generation token guarantees at most ONE live refresh
-            -- loop even on rapid stop/re-arm double-clicks.
+        -- v20.43.55: built like NET CORRELATOR / WATCH STATE:
+        -- toggle button + paired DUMP SPAWNS button. Read-only listener,
+        -- zero auto-action (you move/click manually).
+        if _baSpawnBtnWatchOn then
+            _baSpawnBtnWatchOn = false
             _baSpawnBtnGen = _baSpawnBtnGen + 1
-            local loopGen = _baSpawnBtnGen
+            _G.BA_SPAWN_WATCH = false
+            reconBtn.Text = "SPAWN WATCH"
+            reconBtn.BackgroundColor3 = C.hidden
+            detailText.Text = string.format(
+                "SPAWN WATCH STOPPED\n──────────────────\n%d spawns captured.\nhit 'DUMP SPAWNS' to view them.",
+                #_baSpawnWatchLog)
+        else
+            _baSpawnBtnWatchOn = true
+            _baSpawnBtnGen = _baSpawnBtnGen + 1
             _G.BA_SPAWN_WATCH = true
+            local rwOn = false
             pcall(function()
-                if QIE and QIE.ReplicationWatchdog and not QIE.ReplicationWatchdog.active then
-                    QIE.ReplicationWatchdog.start()
+                if QIE and QIE.ReplicationWatchdog then
+                    if not QIE.ReplicationWatchdog.active then
+                        QIE.ReplicationWatchdog.start()
+                    end
+                    rwOn = QIE.ReplicationWatchdog.active == true
                 end
             end)
             reconBtn.Text = "STOP SPAWN WATCH"
             reconBtn.BackgroundColor3 = C.bad
-            task.spawn(function()
-                while _baSpawnBtnWatchOn and _baSpawnBtnGen == loopGen do
-                    local lines = {
-                        "LIVE SPAWN WATCH (workspace.DescendantAdded, read-only)",
-                        "new keyword-matched BasePart/Model spawns; you move/click manually",
-                        "",
-                    }
-                    local n = #_baSpawnWatchLog
-                    if n == 0 then
-                        table.insert(lines, "(no spawns yet - wait for something to appear)")
-                    else
-                        local first = math.max(1, n - 19)
-                        for i = first, n do
-                            local r = _baSpawnWatchLog[i]
-                            local posStr = r.pos and string.format("@(%.0f,%.0f,%.0f)", r.pos.X, r.pos.Y, r.pos.Z) or "@?"
-                            local distStr = r.dist and string.format(" dist=%.0f", r.dist) or ""
-                            table.insert(lines, string.format("[%s] %s %s%s (%s)",
-                                tostring(r.t or "?"), tostring(r.where or "?"):sub(1, 80),
-                                posStr, distStr, tostring(r.class or "?")))
-                        end
-                    end
-                    if not _baSpawnBtnWatchOn or _baSpawnBtnGen ~= loopGen then break end
-                    detailText.Text = table.concat(lines, "\n")
-                    pcall(function() detail.CanvasPosition = Vector2.new(0, math.huge) end)
-                    task.wait(0.75)
-                end
-            end)
-        else
-            _baSpawnBtnWatchOn = false
-            _baSpawnBtnGen = _baSpawnBtnGen + 1
-            -- v20.43.54: STOP truly stops logging (not just the panel stream);
-            -- a third click re-arms cleanly with a fresh generation token.
-            _G.BA_SPAWN_WATCH = false
-            reconBtn.Text = "SPAWN WATCH"
-            reconBtn.BackgroundColor3 = C.good
-            local out = { "SPAWN WATCH stopped." }
-            local n = #_baSpawnWatchLog
-            if n == 0 then
-                table.insert(out, "no spawns captured.")
-            else
-                local first = math.max(1, n - 19)
-                for i = first, n do
-                    local r = _baSpawnWatchLog[i]
-                    local posStr = r.pos and string.format("@(%.0f,%.0f,%.0f)", r.pos.X, r.pos.Y, r.pos.Z) or "@?"
-                    local distStr = r.dist and string.format(" dist=%.0f", r.dist) or ""
-                    table.insert(out, string.format("[%s] %s %s%s (%s)",
-                        tostring(r.t or "?"), tostring(r.where or "?"):sub(1, 80),
-                        posStr, distStr, tostring(r.class or "?")))
-                end
-            end
-            detailText.Text = table.concat(out, "\n")
-            pcall(function() detail.CanvasPosition = Vector2.new(0, 0) end)
+            detailText.Text = ("SPAWN WATCH ACTIVE (read-only)\n──────────────────\n" ..
+                "workspace.DescendantAdded listener via ReplicationWatchdog (" .. (rwOn and "ACTIVE" or "FAILED TO ARM") .. ").\n" ..
+                "records keyword-matched BasePart/Model spawns with path, class, @(x,y,z), distance from HRP.\n" ..
+                "default keywords: secret/key/clue/code/chest/orb/token/coin/... (set _G.BA_SPAWN_WATCH_ALL=true for ALL spawns).\n\n" ..
+                "zero auto-action - go play; you move and click manually.\n\n" ..
+                "hit 'DUMP SPAWNS' any time to view without stopping. hit this button again to stop.")
         end
     end)
-    -- ========================================================================
+
+    -- v20.43.55: DUMP SPAWNS - view spawn log without stopping/clearing
+    -- (mirrors DUMP NET / DUMP STATE).
+    _baSpawnDumpBtn.MouseButton1Click:Connect(function()
+        pcall(function() switchTab(tabOverview) end)
+        local n = #_baSpawnWatchLog
+        if n == 0 then
+            detailText.Text = "no spawns captured yet. hit 'SPAWN WATCH' first, then play."
+            return
+        end
+        local out = {}
+        table.insert(out, string.format("SPAWN WATCH LOG · %d captured (watcher %s)",
+            n, _baSpawnBtnWatchOn and "ACTIVE" or "stopped"))
+        table.insert(out, "──────────────────────────────────────────────")
+        local start = math.max(1, n - 49)
+        for i = start, n do
+            local r = _baSpawnWatchLog[i]
+            local posStr = r.pos and string.format("@(%.0f,%.0f,%.0f)", r.pos.X, r.pos.Y, r.pos.Z) or "@?"
+            local distStr = r.dist and string.format(" dist=%.0f", r.dist) or ""
+            table.insert(out, string.format("   [%s] %s %s%s (%s)",
+                tostring(r.t or "?"), tostring(r.where or "?"):sub(1, 80),
+                posStr, distStr, tostring(r.class or "?")))
+        end
+        detailText.Text = table.concat(out, "\n")
+        pcall(function() detail.CanvasPosition = Vector2.new(0, 0) end)
+    end)    -- ========================================================================
     -- v20.15.2 · SCRIPT SEARCH — find a literal across collected scripts
     -- ========================================================================
     -- v20.41.2: vanilla Roblox core scripts make literal searches useless

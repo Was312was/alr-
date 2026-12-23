@@ -353,6 +353,27 @@
                lastFullReport (Deep Analyze report) because net/state buffers are
                separate and only rendered by DUMP NET / DUMP STATE. Also keeps
                existing liveLog section when no lastFullReport. No other changes.
+    v20.43.52: (OpenCode-lane) LIVE SPAWN WATCH - read-only workspace
+               descendant listener, ZERO auto-action (no teleport/click/input).
+               Piggybacks on ReplicationWatchdog's DescendantAdded callback
+               (auto-armed on Deep Analyze / NET CORR): new BasePart/Model
+               spawns whose name matches the shared quest-keyword token list
+               (_baQuestKeywordTokens: quest/secret/key/code/hint/trigger/
+               collect/relic/item/puzzle/chain/connect/button/lever/switch/pad/
+               door/portal/chest/clue/symbol/orb/gem/coin/token/keypad/sign/
+               note - same list now used by the H2 origin override) are stored
+               in global _baSpawnWatchLog (cap 100, 0.4s per-path throttle).
+               Position: BasePart.Position unconditionally (origin valid);
+               Model coords reuse _G._BA_HCP_parentCenter (hcpParentCenter's
+               Model-only origin guard; no duplicate helper) - primary-part-less
+               origin Models log without position. Console print
+               "[LIVE SPAWN] path @(x,y,z) dist=N (Class)" is OPT-IN via
+               _G.BA_SPAWN_PRINT=true or _G.BA_SPAWN_WATCH_ALL=true. Report tail
+               adds LIVE SPAWN WATCH section (last 24 with position + distance
+               from HRP) always. Tunables: _G.BA_SPAWN_WATCH=false disables,
+               _G.BA_SPAWN_WATCH_ALL=true unfiltered (all BaseParts/Models),
+               _G.BA_SPAWN_WATCH_KEYS={...} custom keywords. No new top-level
+               locals (new globals only).
     v20.43.51: (OpenCode-lane) hotfix follow-up to v20.43.50 (DeepSeek review):
                - H3 scope narrowed: ReplicationWatchdog _rwIgnore no longer
                  drops every player-character path wholesale; new global
@@ -1067,7 +1088,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.43.51"
+local ANALYZER_VERSION = "v20.43.52"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -7281,6 +7302,89 @@ function _rwPush(entry)
     end
 end
 
+-- v20.43.52: LIVE SPAWN WATCH (read-only listener; ZERO auto-action).
+-- Piggybacks on ReplicationWatchdog's DescendantAdded callback: new
+-- BasePart/Model spawns whose name matches a spawn keyword are printed to the
+-- console as "[LIVE SPAWN] path @(x,y,z) dist=N (Class)" and appended to
+-- _baSpawnWatchLog (cap 100) for the LIVE SPAWN WATCH report section.
+-- Tunables: _G.BA_SPAWN_WATCH = false (off), _G.BA_SPAWN_WATCH_ALL = true
+-- (unfiltered), _G.BA_SPAWN_WATCH_KEYS = { "crate", ... } (custom keywords).
+_baSpawnWatchLog = {}
+_baSpawnWatchSeen = {}
+-- v20.43.52 (DeepSeek review): ONE shared quest-keyword token list, also used
+-- by the H2 origin-override check in scanInvisibleItems.
+_baQuestKeywordTokens = {
+    "quest", "secret", "key", "code", "hint", "trigger", "collect", "relic",
+    "item", "puzzle", "chain", "connect", "button", "lever", "switch", "pad",
+    "door", "portal", "chest", "clue", "symbol", "orb", "gem", "coin",
+    "token", "keypad", "sign", "note",
+}
+_baSpawnWatchKeys = _baQuestKeywordTokens
+
+function _baSpawnWatchNote(d, full, cls)
+    if _G.BA_SPAWN_WATCH == false then return end
+    local isPart, isModel = false, false
+    pcall(function()
+        isPart = d:IsA("BasePart")
+        isModel = (not isPart) and d:IsA("Model")
+    end)
+    if not isPart and not isModel then return end
+    local nm = tostring(d.Name or ""):lower()
+    local matched = false
+    if _G.BA_SPAWN_WATCH_ALL == true then
+        matched = true
+    else
+        local keys = _G.BA_SPAWN_WATCH_KEYS
+        if type(keys) ~= "table" then keys = _baSpawnWatchKeys end
+        for _, k in ipairs(keys) do
+            if nm:find(tostring(k):lower(), 1, true) then matched = true; break end
+        end
+    end
+    if not matched then return end
+    -- v20.43.52 (DeepSeek review): BasePart.Position unconditionally (origin
+    -- is valid); Model coords reuse HiddenContentPredictor's hcpParentCenter
+    -- Model-only origin guard (bbox/primary-part >= 0.001) - no second helper.
+    local pos, size = nil, nil
+    pcall(function()
+        if isPart then
+            pos = d.Position; size = d.Size
+        else
+            local pcn = rawget(_G, "_BA_HCP_parentCenter")
+            if type(pcn) == "function" then
+                local okc, cp = pcall(pcn, d)
+                if okc and cp then pos = cp end
+            end
+        end
+    end)
+    local dist = nil
+    pcall(function()
+        local lp = Players and Players.LocalPlayer
+        local ch = lp and lp.Character
+        local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+        if pos and hrp then dist = (pos - hrp.Position).Magnitude end
+    end)
+    local fullStr = tostring(full or d:GetFullName())
+    local now = os.clock()
+    local last = _baSpawnWatchSeen[fullStr]
+    if last and (now - last) < 0.4 then return end
+    _baSpawnWatchSeen[fullStr] = now
+    local rec = {
+        t = os.date("%H:%M:%S"), where = fullStr,
+        class = tostring(cls or d.ClassName or "?"),
+        pos = pos, size = size, dist = dist, clock = now,
+    }
+    table.insert(_baSpawnWatchLog, rec)
+    if #_baSpawnWatchLog > 100 then table.remove(_baSpawnWatchLog, 1) end
+    local posStr = pos and string.format("@(%.0f,%.0f,%.0f)", pos.X, pos.Y, pos.Z) or "@?"
+    local distStr = dist and string.format(" dist=%.0f", dist) or ""
+    -- v20.43.52 (DeepSeek review): console print is OPT-IN; the report
+    -- section + _baSpawnWatchLog ring are always populated.
+    if _G.BA_SPAWN_PRINT == true or _G.BA_SPAWN_WATCH_ALL == true then
+        print(string.format("[LIVE SPAWN] %s %s%s (%s)",
+            fullStr:sub(1, 160), posStr, distStr, tostring(rec.class)))
+    end
+end
+
 function ReplicationWatchdog.start()
     if ReplicationWatchdog.active then return 0 end
     ReplicationWatchdog.active = true
@@ -7409,6 +7513,10 @@ function ReplicationWatchdog.start()
                 if _rwIgnore(d) then return end
                 hookInstance(d)
                 local cls = d.ClassName
+                -- v20.43.52: read-only live spawn alert (console + report list)
+                pcall(function()
+                    _baSpawnWatchNote(d, d:GetFullName(), cls)
+                end)
                 if _rwIsPhysics(d, cls) then
                     local msg = string.format("%s (%s)", d:GetFullName(), cls)
                     _rwPush({ kind = "PHYSICS_TRIGGER", where = d:GetFullName(), class = cls })
@@ -12225,6 +12333,10 @@ do
         end
         return nil
     end
+
+    -- v20.43.52: expose the Model-only center guard for _baSpawnWatchNote
+    -- (single source of truth; no duplicated origin heuristic).
+    _G._BA_HCP_parentCenter = hcpParentCenter
 
     local function hcpConnectionCount(signal)
         local gc = rawget(_G, "getconnections")
@@ -17126,11 +17238,7 @@ function scanInvisibleItems(cancelled)
             local originNoise = false
             if d.Position.Magnitude < 0.01 then
                 local relevantSig = false
-                for _, w in ipairs({ "quest", "secret", "key", "code", "hint",
-                    "trigger", "collect", "relic", "item", "puzzle", "chain",
-                    "connect", "button", "lever", "switch", "pad", "door",
-                    "portal", "chest", "clue", "symbol", "orb", "gem", "coin",
-                    "token", "keypad", "sign", "note" }) do
+                for _, w in ipairs(_baQuestKeywordTokens) do
                     if nm:find(w, 1, true) then relevantSig = true; break end
                 end
                 if not relevantSig then
@@ -29769,6 +29877,25 @@ local function buildGui()
                         tostring(u.kind), tostring(u.text):sub(1, 80),
                         tostring(u.where or "?"):sub(1, 90)))
                 end
+            end
+        end
+
+        -- v20.43.52: LIVE SPAWN WATCH (read-only workspace.DescendantAdded list)
+        if _baSpawnWatchLog and #_baSpawnWatchLog > 0 then
+            push("")
+            push("╔══════════════════════════════════════════════╗")
+            push("║  🛰 LIVE SPAWN WATCH (read-only listener)      ║")
+            push("╚══════════════════════════════════════════════╝")
+            push("   workspace.DescendantAdded spawns matching spawn keywords.")
+            push("   observations only - you move and click manually.")
+            local swStart = math.max(1, #_baSpawnWatchLog - 24)
+            for swI = swStart, #_baSpawnWatchLog do
+                local r = _baSpawnWatchLog[swI]
+                local posStr = r.pos and string.format("@(%.0f,%.0f,%.0f) ", r.pos.X, r.pos.Y, r.pos.Z) or ""
+                local distStr = r.dist and string.format(" dist=%.0f", r.dist) or ""
+                push(string.format("   [%s] %s %s%s (%s)",
+                    tostring(r.t or "?"), tostring(r.where or "?"):sub(1, 90),
+                    posStr, distStr, tostring(r.class or "?")))
             end
         end
 

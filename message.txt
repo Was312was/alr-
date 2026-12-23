@@ -353,6 +353,20 @@
                lastFullReport (Deep Analyze report) because net/state buffers are
                separate and only rendered by DUMP NET / DUMP STATE. Also keeps
                existing liveLog section when no lastFullReport. No other changes.
+    v20.43.53: (OpenCode-lane) START RECON button repurposed as the live spawn
+               watch toggle (user request: "replace the start recon button
+               with the same thing but switched out with the descendant
+               function"; StartDetector button path retired, static HIDDEN
+               START RECON text still ships in Deep Analyze reports). Button
+               label is now SPAWN WATCH. Click: sets _G.BA_SPAWN_WATCH=true
+               (prior value saved), starts ReplicationWatchdog if not active,
+               starts a 0.75s refresh task writing the latest 20
+               _baSpawnWatchLog entries into the detail panel as
+               "[HH:MM:SS] path @(x,y,z) dist=N (Class)", button flips to STOP
+               SPAWN WATCH. Second click: stops loop, restores prior
+               _G.BA_SPAWN_WATCH, shows final list. Read-only, zero auto-action;
+               report-tail LIVE SPAWN WATCH section unchanged. No new top-level
+               locals (globals _baSpawnBtnWatchOn/_baSpawnBtnPrevWatch only).
     v20.43.52: (OpenCode-lane) LIVE SPAWN WATCH - read-only workspace
                descendant listener, ZERO auto-action (no teleport/click/input).
                Piggybacks on ReplicationWatchdog's DescendantAdded callback
@@ -1088,7 +1102,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.43.52"
+local ANALYZER_VERSION = "v20.43.53"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -7311,6 +7325,8 @@ end
 -- (unfiltered), _G.BA_SPAWN_WATCH_KEYS = { "crate", ... } (custom keywords).
 _baSpawnWatchLog = {}
 _baSpawnWatchSeen = {}
+_baSpawnBtnWatchOn = false
+_baSpawnBtnPrevWatch = nil
 -- v20.43.52 (DeepSeek review): ONE shared quest-keyword token list, also used
 -- by the H2 origin-override check in scanInvisibleItems.
 _baQuestKeywordTokens = {
@@ -18404,7 +18420,7 @@ local function buildGui()
     local stateDumpBtn = makeAction("📊 DUMP STATE", 110, C.panel3)     -- dump without stopping
     local coordBtn   = makeAction("📍 ESP COORDS", 100, C.good)
     local touchBtn   = makeAction("🔍 TOUCH ANCHORS", 110, C.good)
-    local reconBtn   = makeAction("🕵 START RECON", 130, C.good)       -- A-D hidden-start pipeline
+    local reconBtn   = makeAction("SPAWN WATCH", 130, C.good)       -- A-D hidden-start pipeline
     local searchBtn  = makeAction("🔎 SCRIPT SEARCH", 130, C.panel3)    -- find a literal across scripts
 
     -- v18.5: collapse the overflow row by default
@@ -26231,7 +26247,7 @@ local function buildGui()
         return gates
     end
 
-    local LastStartCandidates = {}
+    local _LastStartCandidates = {}
     local StartDetector = {
         active = false,
         candidates = {},
@@ -26357,7 +26373,7 @@ local function buildGui()
     local function buildStartReconText(badge, scripts, cancelled)
         local cands = scanStartCandidates(cancelled)
         bindStartCandidates(cands, scripts, cancelled)
-        LastStartCandidates = cands
+        _LastStartCandidates = cands
         local gates = scanStateGates(cancelled)
         local out = {}
         local function push(s) out[#out + 1] = s end
@@ -30442,45 +30458,71 @@ local function buildGui()
     -- ========================================================================
     reconBtn.MouseButton1Click:Connect(function()
         pcall(function() switchTab(tabOverview) end)
-        local badge = lastScanContext and lastScanContext.badge or nil
-        if not badge then
-            detailText.Text = "🕵 run Deep Analyze on a badge first, then press START RECON."
-            return
-        end
-        if not StartDetector.active then
-            local text = buildStartReconText(badge, cachedScripts or {}, cancelled)
-            local cands = LastStartCandidates
-            if not cands or #cands == 0 then
-                cands = scanStartCandidates(cancelled)
-                bindStartCandidates(cands, cachedScripts or {}, cancelled)
-            end
-            StartDetector.arm(cands)
-            reconBtn.Text = "🕵 STOP RECON"
+        -- v20.43.53: repurposed button - toggles the read-only DescendantAdded
+        -- live spawn watcher (no auto-action; you move/click manually). The
+        -- static HIDDEN START RECON text still ships in Deep Analyze reports.
+        if not _baSpawnBtnWatchOn then
+            _baSpawnBtnWatchOn = true
+            _baSpawnBtnPrevWatch = _G.BA_SPAWN_WATCH
+            _G.BA_SPAWN_WATCH = true
+            pcall(function()
+                if QIE and QIE.ReplicationWatchdog and not QIE.ReplicationWatchdog.active then
+                    QIE.ReplicationWatchdog.start()
+                end
+            end)
+            reconBtn.Text = "STOP SPAWN WATCH"
             reconBtn.BackgroundColor3 = C.bad
-            detailText.Text = text .. "\n🕵 ARMED: interact with a candidate. the first state change is the hidden trigger."
-            pcall(function() detail.CanvasPosition = Vector2.new(0, 0) end)
-        else
-            StartDetector.disarm()
-            reconBtn.Text = "🕵 START RECON"
-            reconBtn.BackgroundColor3 = C.good
-            local trig = StartDetector.dump()
-            local out = { "🕵 START RECON stopped." }
-            if #trig == 0 then
-                table.insert(out, "no trigger captured. arm again and interact with the top candidates.")
-            else
-                for i, t in ipairs(trig) do
-                    table.insert(out, string.format("[%d] %s · %s", i, tostring(t.cand.kind), tostring(t.cand.name)))
-                    for j, ch in ipairs(t.changes) do
-                        if j > 8 then break end
-                        table.insert(out, "   + " .. ch)
+            task.spawn(function()
+                while _baSpawnBtnWatchOn do
+                    local lines = {
+                        "LIVE SPAWN WATCH (workspace.DescendantAdded, read-only)",
+                        "new keyword-matched BasePart/Model spawns; you move/click manually",
+                        "",
+                    }
+                    local n = #_baSpawnWatchLog
+                    if n == 0 then
+                        table.insert(lines, "(no spawns yet - wait for something to appear)")
+                    else
+                        local first = math.max(1, n - 19)
+                        for i = first, n do
+                            local r = _baSpawnWatchLog[i]
+                            local posStr = r.pos and string.format("@(%.0f,%.0f,%.0f)", r.pos.X, r.pos.Y, r.pos.Z) or "@?"
+                            local distStr = r.dist and string.format(" dist=%.0f", r.dist) or ""
+                            table.insert(lines, string.format("[%s] %s %s%s (%s)",
+                                tostring(r.t or "?"), tostring(r.where or "?"):sub(1, 80),
+                                posStr, distStr, tostring(r.class or "?")))
+                        end
                     end
+                    if not _baSpawnBtnWatchOn then break end
+                    detailText.Text = table.concat(lines, "\n")
+                    pcall(function() detail.CanvasPosition = Vector2.new(0, math.huge) end)
+                    task.wait(0.75)
+                end
+            end)
+        else
+            _baSpawnBtnWatchOn = false
+            _G.BA_SPAWN_WATCH = _baSpawnBtnPrevWatch
+            reconBtn.Text = "SPAWN WATCH"
+            reconBtn.BackgroundColor3 = C.good
+            local out = { "SPAWN WATCH stopped." }
+            local n = #_baSpawnWatchLog
+            if n == 0 then
+                table.insert(out, "no spawns captured.")
+            else
+                local first = math.max(1, n - 19)
+                for i = first, n do
+                    local r = _baSpawnWatchLog[i]
+                    local posStr = r.pos and string.format("@(%.0f,%.0f,%.0f)", r.pos.X, r.pos.Y, r.pos.Z) or "@?"
+                    local distStr = r.dist and string.format(" dist=%.0f", r.dist) or ""
+                    table.insert(out, string.format("[%s] %s %s%s (%s)",
+                        tostring(r.t or "?"), tostring(r.where or "?"):sub(1, 80),
+                        posStr, distStr, tostring(r.class or "?")))
                 end
             end
             detailText.Text = table.concat(out, "\n")
             pcall(function() detail.CanvasPosition = Vector2.new(0, 0) end)
         end
     end)
-
     -- ========================================================================
     -- v20.15.2 · SCRIPT SEARCH — find a literal across collected scripts
     -- ========================================================================

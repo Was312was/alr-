@@ -353,6 +353,20 @@
                lastFullReport (Deep Analyze report) because net/state buffers are
                separate and only rendered by DUMP NET / DUMP STATE. Also keeps
                existing liveLog section when no lastFullReport. No other changes.
+    v20.43.54: (OpenCode-lane) hotfix follow-up to v20.43.53 (DeepSeek review):
+               (1) report START RECON section D text no longer tells the user to
+               press the retired START RECON button; it now says the button was
+               replaced by SPAWN WATCH and the static detector is not wired to a
+               button (use the candidate list above + NET CORRELATOR/WATCH
+               STATE for manual capture).
+               (2) SPAWN WATCH STOP now sets _G.BA_SPAWN_WATCH = false, so the
+               watcher truly stops logging (not just panel streaming); removed
+               _baSpawnBtnPrevWatch. A third click re-arms cleanly.
+               (3) new global generation token _baSpawnBtnGen: arm increments it
+               and captures local loopGen; stop increments it; refresh loop runs
+               only while _baSpawnBtnWatchOn and _baSpawnBtnGen == loopGen =>
+               at most ONE loop even on rapid stop/re-arm double-clicks.
+               No new top-level locals.
     v20.43.53: (OpenCode-lane) START RECON button repurposed as the live spawn
                watch toggle (user request: "replace the start recon button
                with the same thing but switched out with the descendant
@@ -1102,7 +1116,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.43.53"
+local ANALYZER_VERSION = "v20.43.54"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -7326,7 +7340,7 @@ end
 _baSpawnWatchLog = {}
 _baSpawnWatchSeen = {}
 _baSpawnBtnWatchOn = false
-_baSpawnBtnPrevWatch = nil
+_baSpawnBtnGen = 0
 -- v20.43.52 (DeepSeek review): ONE shared quest-keyword token list, also used
 -- by the H2 origin-override check in scanInvisibleItems.
 _baQuestKeywordTokens = {
@@ -26660,10 +26674,11 @@ local function buildGui()
             push("   (none visible)")
         end
         push("")
-        push("▶ D · RUNTIME START DETECTOR")
-        push("   press 🕵 START RECON to arm. interact with a candidate; the first")
-        push("   remote/state/position change within 3s is marked the hidden trigger.")
-        push("   (enable 🌐 NET CORRELATOR + 👁 WATCH STATE for remote/state capture)")
+                push("D - RUNTIME START DETECTOR")
+        push("   the old START RECON button was replaced by SPAWN WATCH")
+        push("   (live workspace.DescendantAdded spawn list - read-only).")
+        push("   this static detector is not wired to a button right now; use the")
+        push("   candidate list above + NET CORRELATOR / WATCH STATE for manual capture.")
         push("")
         return table.concat(out, "\n")
     end
@@ -30463,7 +30478,10 @@ local function buildGui()
         -- static HIDDEN START RECON text still ships in Deep Analyze reports.
         if not _baSpawnBtnWatchOn then
             _baSpawnBtnWatchOn = true
-            _baSpawnBtnPrevWatch = _G.BA_SPAWN_WATCH
+            -- v20.43.54: generation token guarantees at most ONE live refresh
+            -- loop even on rapid stop/re-arm double-clicks.
+            _baSpawnBtnGen = _baSpawnBtnGen + 1
+            local loopGen = _baSpawnBtnGen
             _G.BA_SPAWN_WATCH = true
             pcall(function()
                 if QIE and QIE.ReplicationWatchdog and not QIE.ReplicationWatchdog.active then
@@ -30473,7 +30491,7 @@ local function buildGui()
             reconBtn.Text = "STOP SPAWN WATCH"
             reconBtn.BackgroundColor3 = C.bad
             task.spawn(function()
-                while _baSpawnBtnWatchOn do
+                while _baSpawnBtnWatchOn and _baSpawnBtnGen == loopGen do
                     local lines = {
                         "LIVE SPAWN WATCH (workspace.DescendantAdded, read-only)",
                         "new keyword-matched BasePart/Model spawns; you move/click manually",
@@ -30493,7 +30511,7 @@ local function buildGui()
                                 posStr, distStr, tostring(r.class or "?")))
                         end
                     end
-                    if not _baSpawnBtnWatchOn then break end
+                    if not _baSpawnBtnWatchOn or _baSpawnBtnGen ~= loopGen then break end
                     detailText.Text = table.concat(lines, "\n")
                     pcall(function() detail.CanvasPosition = Vector2.new(0, math.huge) end)
                     task.wait(0.75)
@@ -30501,7 +30519,10 @@ local function buildGui()
             end)
         else
             _baSpawnBtnWatchOn = false
-            _G.BA_SPAWN_WATCH = _baSpawnBtnPrevWatch
+            _baSpawnBtnGen = _baSpawnBtnGen + 1
+            -- v20.43.54: STOP truly stops logging (not just the panel stream);
+            -- a third click re-arms cleanly with a fresh generation token.
+            _G.BA_SPAWN_WATCH = false
             reconBtn.Text = "SPAWN WATCH"
             reconBtn.BackgroundColor3 = C.good
             local out = { "SPAWN WATCH stopped." }

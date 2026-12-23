@@ -353,6 +353,16 @@
                lastFullReport (Deep Analyze report) because net/state buffers are
                separate and only rendered by DUMP NET / DUMP STATE. Also keeps
                existing liveLog section when no lastFullReport. No other changes.
+    v20.43.57: (OpenCode-lane) SPAWN WATCH miss-diagnostics polish (DeepSeek
+               .56 review): DUMP SPAWNS when 0 spawns matched but misses were
+               recorded now prints "SPAWN WATCH: 0 matched; N BasePart/Model
+               spawn(s) seen but filtered by keyword list" + how to widen
+               (_G.BA_SPAWN_WATCH_ALL=true / _G.BA_SPAWN_WATCH_KEYS) + up to 12
+               skipped Class:Name xN samples, instead of "no spawns captured
+               yet". STOP summary also appends the filtered-spawn count when
+               > 0. Miss tracking was already always-on in .56 (incremented in
+               _baSpawnWatchNote whenever keyword filter skips a BasePart/Model;
+               live feed footer also shows it). No new top-level locals.
     v20.43.56: (OpenCode-lane) SPAWN WATCH default-filter fix (user test: a
                ServerStorage-spawned object was not caught). Root cause: the
                default keyword list had been narrowed to the H2 shared quest
@@ -1149,7 +1159,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.43.56"
+local ANALYZER_VERSION = "v20.43.57"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -30538,9 +30548,11 @@ local function buildGui()
             _G.BA_SPAWN_WATCH = false
             reconBtn.Text = "SPAWN WATCH"
             reconBtn.BackgroundColor3 = C.hidden
+            local stopMiss = _baSpawnWatchMissCount or 0
             detailText.Text = string.format(
-                "SPAWN WATCH STOPPED\n──────────────────\n%d spawns captured.\nhit 'DUMP SPAWNS' to view them.",
-                #_baSpawnWatchLog)
+                "SPAWN WATCH STOPPED\n──────────────────\n%d spawns captured.\n%s\nhit 'DUMP SPAWNS' to view them.",
+                #_baSpawnWatchLog,
+                stopMiss > 0 and string.format("(%d BasePart/Model spawn(s) were filtered by keyword list - hit DUMP SPAWNS)", stopMiss) or "")
         else
             _baSpawnBtnWatchOn = true
             _baSpawnBtnGen = _baSpawnBtnGen + 1
@@ -30606,7 +30618,24 @@ local function buildGui()
         pcall(function() switchTab(tabOverview) end)
         local n = #_baSpawnWatchLog
         if n == 0 then
-            detailText.Text = "no spawns captured yet. hit 'SPAWN WATCH' first, then play."
+            -- v20.43.57: distinguish "watcher broken" from "spawns were filtered"
+            local missN = _baSpawnWatchMissCount or 0
+            if missN > 0 then
+                local out0 = {
+                    string.format("SPAWN WATCH: 0 matched; %d BasePart/Model spawn(s) seen but filtered by keyword list.", missN),
+                    "set _G.BA_SPAWN_WATCH_ALL=true (log ALL) or add names via _G.BA_SPAWN_WATCH_KEYS.",
+                    "samples skipped:",
+                }
+                local shownM = 0
+                for mk, mc in pairs(_baSpawnWatchMissNames or {}) do
+                    if shownM >= 12 then break end
+                    shownM = shownM + 1
+                    table.insert(out0, string.format("   skipped: %s x%d", tostring(mk):sub(1, 70), mc))
+                end
+                detailText.Text = table.concat(out0, "\n")
+            else
+                detailText.Text = "no spawns captured yet. hit 'SPAWN WATCH' first, then play."
+            end
             return
         end
         local out = {}

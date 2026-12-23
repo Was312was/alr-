@@ -353,6 +353,20 @@
                lastFullReport (Deep Analyze report) because net/state buffers are
                separate and only rendered by DUMP NET / DUMP STATE. Also keeps
                existing liveLog section when no lastFullReport. No other changes.
+    v20.43.58: (OpenCode-lane) SPAWN WATCH usability fixes (user report):
+               (1) COPY ALL LOG now appends a separate
+               "--- SPAWN WATCH LOG (n entries; watcher ACTIVE/stopped) ---"
+               section (all captured spawns with time/path/@(x,y,z)/dist/class
+               + filtered count and up to 12 skipped Class:Name samples) after
+               the NET CORR / STATE WATCH sections, in both clipboard and
+               fulllog_*.txt.
+               (2) Live feed no longer fights the rest of the UI: while
+               streaming, the loop remembers the last text it wrote
+               (_baSpawnFeedLast); if detailText changes under it (any other
+               button/panel/tool was used), the loop exits instead of
+               overwriting your output. Watcher keeps capturing; click
+               DUMP SPAWNS any time to view the full log, STOP SPAWN WATCH to
+               end. No new top-level locals (global _baSpawnFeedLast added).
     v20.43.57: (OpenCode-lane) SPAWN WATCH miss-diagnostics polish (DeepSeek
                .56 review): DUMP SPAWNS when 0 spawns matched but misses were
                recorded now prints "SPAWN WATCH: 0 matched; N BasePart/Model
@@ -1159,7 +1173,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.43.57"
+local ANALYZER_VERSION = "v20.43.58"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -7387,6 +7401,7 @@ _baSpawnWatchMissNames = {}
 _baSpawnBtnWatchOn = false
 _baSpawnBtnGen = 0
 _baSpawnDumpBtn = nil
+_baSpawnFeedLast = nil
 -- v20.43.52 (DeepSeek review): shared quest-keyword token list, also used by
 -- the H2 origin-override check in scanInvisibleItems.
 _baQuestKeywordTokens = {
@@ -30213,6 +30228,34 @@ local function buildGui()
                         tostring(e.prop or "?"), tostring(e.value or ""):sub(1, 120)))
                 end
             end
+            -- v20.43.58: SPAWN WATCH LOG section (read-only spawn list)
+            do
+                local swLog = _baSpawnWatchLog or {}
+                table.insert(nl, "")
+                table.insert(nl, string.format("--- SPAWN WATCH LOG (%d entries; watcher %s) ---",
+                    #swLog, _baSpawnBtnWatchOn and "ACTIVE" or "stopped"))
+                if #swLog == 0 then
+                    table.insert(nl, "(no spawns captured)")
+                else
+                    for _, r in ipairs(swLog) do
+                        local posStr = r.pos and string.format("@(%.0f,%.0f,%.0f)", r.pos.X, r.pos.Y, r.pos.Z) or "@?"
+                        local distStr = r.dist and string.format(" dist=%.0f", r.dist) or ""
+                        table.insert(nl, string.format("[%s] %s %s%s (%s)", tostring(r.t or "?"),
+                            tostring(r.where or "?"):sub(1, 160), posStr, distStr, tostring(r.class or "?")))
+                    end
+                end
+                if (_baSpawnWatchMissCount or 0) > 0 then
+                    table.insert(nl, string.format(
+                        "filtered by keyword list: %d (set _G.BA_SPAWN_WATCH_ALL=true to log ALL)",
+                        _baSpawnWatchMissCount or 0))
+                    local swMissShown = 0
+                    for mk, mc in pairs(_baSpawnWatchMissNames or {}) do
+                        if swMissShown >= 12 then break end
+                        swMissShown = swMissShown + 1
+                        table.insert(nl, string.format("   skipped: %s x%d", tostring(mk):sub(1, 70), mc))
+                    end
+                end
+            end
             full = full .. "\n" .. table.concat(nl, "\n")
         end
         local copied = false
@@ -30546,6 +30589,7 @@ local function buildGui()
             _baSpawnBtnWatchOn = false
             _baSpawnBtnGen = _baSpawnBtnGen + 1
             _G.BA_SPAWN_WATCH = false
+            _baSpawnFeedLast = nil
             reconBtn.Text = "SPAWN WATCH"
             reconBtn.BackgroundColor3 = C.hidden
             local stopMiss = _baSpawnWatchMissCount or 0
@@ -30575,6 +30619,7 @@ local function buildGui()
                 "default keywords: secret/key/clue/code/chest/orb/token/coin/... (set _G.BA_SPAWN_WATCH_ALL=true for ALL spawns).\n\n" ..
                 "zero auto-action - go play; you move and click manually.\n\n" ..
                 "hit 'DUMP SPAWNS' any time to view without stopping. hit this button again to stop.")
+            _baSpawnFeedLast = detailText.Text
             -- v20.43.56: live 0.75s panel stream restored (hybrid: button
             -- chrome matches NET CORR/WATCH STATE, plus live spawn feed).
             task.spawn(function()
@@ -30605,7 +30650,15 @@ local function buildGui()
                             _baSpawnWatchMissCount or 0))
                     end
                     if not _baSpawnBtnWatchOn or _baSpawnBtnGen ~= loopGen then break end
-                    detailText.Text = table.concat(lines, "\n")
+                    -- v20.43.58: stop overwriting the detail panel if the user
+                    -- opened another tool (panel content changed under us).
+                    if _baSpawnFeedLast ~= nil and detailText.Text ~= _baSpawnFeedLast then
+                        _baSpawnFeedLast = nil
+                        break
+                    end
+                    local feedText = table.concat(lines, "\n")
+                    detailText.Text = feedText
+                    _baSpawnFeedLast = feedText
                     pcall(function() detail.CanvasPosition = Vector2.new(0, math.huge) end)
                     task.wait(0.75)
                 end

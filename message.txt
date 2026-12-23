@@ -353,6 +353,29 @@
                lastFullReport (Deep Analyze report) because net/state buffers are
                separate and only rendered by DUMP NET / DUMP STATE. Also keeps
                existing liveLog section when no lastFullReport. No other changes.
+    v20.43.56: (OpenCode-lane) SPAWN WATCH default-filter fix (user test: a
+               ServerStorage-spawned object was not caught). Root cause: the
+               default keyword list had been narrowed to the H2 shared quest
+               tokens (secret/key/code/chest/clue/...), which do not include
+               common spawn names (crate/gift/present/drop/ornament/candy/...).
+               _baSpawnWatchKeys is now its own list = shared quest tokens PLUS
+               common spawn object names (crate, gift, present, drop, spawn,
+               prize, reward, event, boss, pickup, package, bundle, parcel,
+               loot, capsule, artifact, collectible, ornament, candy,
+               snowflake, pumpkin, toy, doll, bag, box, star, egg, balloon,
+               basket); _baQuestKeywordTokens (H2 origin override) unchanged.
+               Also: _baSpawnWatchMissCount/_baSpawnWatchMissNames now count
+               BasePart/Model spawns skipped by the keyword filter (per
+               Class:Name); DUMP SPAWNS prints the filtered count + up to 12
+               skipped names so misses are visible (set
+               _G.BA_SPAWN_WATCH_ALL=true to log all of them).
+               Also restores the 0.75s live detail-panel stream while armed
+               (hybrid per DeepSeek/Claude review: .55 button chrome matches
+               NET CORR/WATCH STATE, live feed kept on top; onboarding text
+               shows first 1.5s, then latest 20 spawns + filtered count keep
+               refreshing; generation guard _baSpawnBtnGen prevents stacked
+               loops; stop button still sets _G.BA_SPAWN_WATCH=false). No new
+               top-level locals.
     v20.43.55: (OpenCode-lane) SPAWN WATCH built like NET CORRELATOR / WATCH
                STATE (button-wise, per user request): same hidden-color idle
                style, red stop state ("STOP SPAWN WATCH"), explanatory start
@@ -1126,7 +1149,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.43.55"
+local ANALYZER_VERSION = "v20.43.56"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -7349,18 +7372,31 @@ end
 -- (unfiltered), _G.BA_SPAWN_WATCH_KEYS = { "crate", ... } (custom keywords).
 _baSpawnWatchLog = {}
 _baSpawnWatchSeen = {}
+_baSpawnWatchMissCount = 0
+_baSpawnWatchMissNames = {}
 _baSpawnBtnWatchOn = false
 _baSpawnBtnGen = 0
 _baSpawnDumpBtn = nil
--- v20.43.52 (DeepSeek review): ONE shared quest-keyword token list, also used
--- by the H2 origin-override check in scanInvisibleItems.
+-- v20.43.52 (DeepSeek review): shared quest-keyword token list, also used by
+-- the H2 origin-override check in scanInvisibleItems.
 _baQuestKeywordTokens = {
     "quest", "secret", "key", "code", "hint", "trigger", "collect", "relic",
     "item", "puzzle", "chain", "connect", "button", "lever", "switch", "pad",
     "door", "portal", "chest", "clue", "symbol", "orb", "gem", "coin",
     "token", "keypad", "sign", "note",
 }
-_baSpawnWatchKeys = _baQuestKeywordTokens
+-- v20.43.56: spawn-watch keywords = shared quest tokens PLUS common spawn
+-- object names (the shared list alone missed crate/gift/present/etc. spawns).
+_baSpawnWatchKeys = {
+    "quest", "secret", "key", "code", "hint", "trigger", "collect", "relic",
+    "item", "puzzle", "chain", "connect", "button", "lever", "switch", "pad",
+    "door", "portal", "chest", "clue", "symbol", "orb", "gem", "coin",
+    "token", "keypad", "sign", "note",
+    "crate", "gift", "present", "drop", "spawn", "prize", "reward", "event",
+    "boss", "pickup", "package", "bundle", "parcel", "loot", "capsule",
+    "artifact", "collectible", "ornament", "candy", "snowflake", "pumpkin",
+    "toy", "doll", "bag", "box", "star", "egg", "balloon", "basket",
+}
 
 function _baSpawnWatchNote(d, full, cls)
     if _G.BA_SPAWN_WATCH == false then return end
@@ -7381,7 +7417,15 @@ function _baSpawnWatchNote(d, full, cls)
             if nm:find(tostring(k):lower(), 1, true) then matched = true; break end
         end
     end
-    if not matched then return end
+    if not matched then
+        -- v20.43.56: track filtered BasePart/Model spawns so DUMP SPAWNS can
+        -- show what the keyword filter hid (set _G.BA_SPAWN_WATCH_ALL=true to
+        -- log everything).
+        _baSpawnWatchMissCount = (_baSpawnWatchMissCount or 0) + 1
+        local mkey = tostring(d.ClassName or "?") .. ":" .. tostring(d.Name or "?")
+        _baSpawnWatchMissNames[mkey] = (_baSpawnWatchMissNames[mkey] or 0) + 1
+        return
+    end
     -- v20.43.52 (DeepSeek review): BasePart.Position unconditionally (origin
     -- is valid); Model coords reuse HiddenContentPredictor's hcpParentCenter
     -- Model-only origin guard (bbox/primary-part >= 0.001) - no second helper.
@@ -30500,6 +30544,7 @@ local function buildGui()
         else
             _baSpawnBtnWatchOn = true
             _baSpawnBtnGen = _baSpawnBtnGen + 1
+            local loopGen = _baSpawnBtnGen
             _G.BA_SPAWN_WATCH = true
             local rwOn = false
             pcall(function()
@@ -30518,7 +30563,41 @@ local function buildGui()
                 "default keywords: secret/key/clue/code/chest/orb/token/coin/... (set _G.BA_SPAWN_WATCH_ALL=true for ALL spawns).\n\n" ..
                 "zero auto-action - go play; you move and click manually.\n\n" ..
                 "hit 'DUMP SPAWNS' any time to view without stopping. hit this button again to stop.")
-        end
+            -- v20.43.56: live 0.75s panel stream restored (hybrid: button
+            -- chrome matches NET CORR/WATCH STATE, plus live spawn feed).
+            task.spawn(function()
+                task.wait(1.5)
+                while _baSpawnBtnWatchOn and _baSpawnBtnGen == loopGen do
+                    local lines = {
+                        "SPAWN WATCH ACTIVE (read-only live feed - latest 20)",
+                        "hit DUMP SPAWNS for the full log; hit STOP SPAWN WATCH to stop",
+                        "",
+                    }
+                    local ln = #_baSpawnWatchLog
+                    if ln == 0 then
+                        table.insert(lines, "(no spawns yet - wait for something to appear)")
+                    else
+                        local firstI = math.max(1, ln - 19)
+                        for i = firstI, ln do
+                            local r = _baSpawnWatchLog[i]
+                            local posStr = r.pos and string.format("@(%.0f,%.0f,%.0f)", r.pos.X, r.pos.Y, r.pos.Z) or "@?"
+                            local distStr = r.dist and string.format(" dist=%.0f", r.dist) or ""
+                            table.insert(lines, string.format("[%s] %s %s%s (%s)",
+                                tostring(r.t or "?"), tostring(r.where or "?"):sub(1, 80),
+                                posStr, distStr, tostring(r.class or "?")))
+                        end
+                    end
+                    if (_baSpawnWatchMissCount or 0) > 0 then
+                        table.insert(lines, string.format(
+                            "filtered by keyword list: %d (set _G.BA_SPAWN_WATCH_ALL=true to log ALL)",
+                            _baSpawnWatchMissCount or 0))
+                    end
+                    if not _baSpawnBtnWatchOn or _baSpawnBtnGen ~= loopGen then break end
+                    detailText.Text = table.concat(lines, "\n")
+                    pcall(function() detail.CanvasPosition = Vector2.new(0, math.huge) end)
+                    task.wait(0.75)
+                end
+            end)        end
     end)
 
     -- v20.43.55: DUMP SPAWNS - view spawn log without stopping/clearing
@@ -30542,6 +30621,19 @@ local function buildGui()
             table.insert(out, string.format("   [%s] %s %s%s (%s)",
                 tostring(r.t or "?"), tostring(r.where or "?"):sub(1, 80),
                 posStr, distStr, tostring(r.class or "?")))
+        end
+        -- v20.43.56: show what the keyword filter skipped (diagnostic)
+        if (_baSpawnWatchMissCount or 0) > 0 then
+            table.insert(out, "")
+            table.insert(out, string.format(
+                "filtered by keyword list: %d BasePart/Model spawn(s) (set _G.BA_SPAWN_WATCH_ALL=true to log ALL)",
+                _baSpawnWatchMissCount or 0))
+            local missShown = 0
+            for mk, mc in pairs(_baSpawnWatchMissNames or {}) do
+                if missShown >= 12 then break end
+                missShown = missShown + 1
+                table.insert(out, string.format("   skipped: %s x%d", tostring(mk):sub(1, 70), mc))
+            end
         end
         detailText.Text = table.concat(out, "\n")
         pcall(function() detail.CanvasPosition = Vector2.new(0, 0) end)

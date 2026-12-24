@@ -353,6 +353,31 @@
                lastFullReport (Deep Analyze report) because net/state buffers are
                separate and only rendered by DUMP NET / DUMP STATE. Also keeps
                existing liveLog section when no lastFullReport. No other changes.
+    v20.43.60: (OpenCode-lane) HIDDEN ASSET IDS report section (user idea;
+               Qwen/DeepSeek/Claude locked spec; first Reach-axis cycle-3
+               feature). New HCP builder hcpBuildHiddenAssetLines, dispatched
+               as timed phase hcp-hidden-assets at the end of HCP buildReport;
+               opts.badgeTokens = scanTokens now passed from runAnalysis.
+               - classes: Decal, Texture, MeshPart (MeshId + TextureID),
+                 ImageLabel, ImageButton. No Sound/Animation/VFX classes.
+               - behind-prompt gate: ProximityPrompt or ClickDetector (incl.
+                 blank prompts) on the asset itself, any direct child, or any
+                 ancestor's direct child within 8 levels (+ recursive nearby
+                 lookup for the first 3 ancestor levels); requires match.
+               - three-way hidden check: invisible BasePart ancestor
+                 (Transparency >= 0.95) OR hidden GUI (Visible=false /
+                 Enabled=false ancestor) OR path/name/parent-name matches a
+                 badge token (opts.badgeTokens) or shared quest keyword
+                 (_baQuestKeywordTokens).
+               - exclusions: player/ESP noise (_baIsPlayerNoisePath), admin UI
+                 (_baIsAdminUiPath), UGC_PATH_NOISE segments, BadgeAnalyzer UI.
+               - asset id parser: rbxassetid://N, ?id=N or plain digits; dedupe
+                 by asset id (count xN, first path); badge-token matches sort
+                 first; cap 20 shown out of 60 collected.
+               - output per entry: [kind] rbxassetid://id (why-hidden, prompt) at
+                 path @(x,y,z) + https://www.roblox.com/library/<id> link.
+               - static only: no HTTP, nothing executed, read-only. No new
+                 top-level locals.
     v20.43.59: (OpenCode-lane) SPAWN WATCH panel ownership model (DeepSeek/
                Claude follow-up to .58): new global _baDetailOwner ("spawnwatch"
                while the live feed owns the detail panel; "dumpspawns" after
@@ -1191,7 +1216,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.43.59"
+local ANALYZER_VERSION = "v20.43.60"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -15568,6 +15593,256 @@ do
         return out
     end
 
+    -- v20.43.60: HIDDEN ASSET IDS (read-only visual-only, behind-prompt gate).
+    -- Extracts visual asset ids (Decal/Texture/MeshPart.MeshId+TextureID/
+    -- ImageLabel/ImageButton) attached to hidden/interactable objects so the
+    -- asset can be previewed in a browser without walking there. Static only -
+    -- no HTTP; observation only.
+    local function hcpAssetIdOf(raw)
+        local s = tostring(raw or "")
+        if s == "" then return nil end
+        local id = s:match("[Rr][Bb][Xx][Aa][Ss][Ss][Ee][Tt][Ii][Dd]://(%d+)")
+            or s:match("[?&]id=(%d+)")
+            or s:match("^%s*(%d+)%s*$")
+        if id and #id >= 3 then return id end
+        return nil
+    end
+
+    local function hcpBuildHiddenAssetLines(opts)
+        opts = opts or {}
+        local out = {}
+        local function push(s) out[#out + 1] = s end
+        local cancelled = opts.cancelled or function() return false end
+        local DEADLINE = 1.0
+        local CAP = 20
+        local badgeToks = {}
+        if type(opts.badgeTokens) == "table" then
+            for _, tok in ipairs(opts.badgeTokens) do
+                local t = tostring(tok or ""):lower()
+                -- v20.43.60 (DeepSeek review): drop pure-numeric tokens
+                -- (e.g. "100"/"2024") so asset paths/ids don't match numbers.
+                if #t >= 3 and not t:match("^%d+$") then badgeToks[#badgeToks + 1] = t end
+            end
+        end
+        local function pathHits(txt)
+            if #badgeToks > 0 then
+                for _, bt in ipairs(badgeToks) do
+                    if txt:find(bt, 1, true) then return true, "badge-token" end
+                end
+            end
+            for _, kw in ipairs(_baQuestKeywordTokens) do
+                if txt:find(kw, 1, true) then return true, "keyword" end
+            end
+            return false, nil
+        end
+        local function findPromptOnChain(inst)
+            -- v20.43.60 (Claude/DeepSeek review): ancestor-chain scoped only.
+            -- Stops at workspace/game; recursive lookup runs ONCE inside the
+            -- nearest Model ancestor, never on workspace/Folder/other branches.
+            local okSelf, hasPrompt = pcall(function()
+                return inst:FindFirstChildOfClass("ProximityPrompt") ~= nil
+                    or inst:FindFirstChildOfClass("ClickDetector") ~= nil
+            end)
+            if okSelf and hasPrompt then return "prompt-child" end
+            local cur, depth = inst, 0
+            local didModelRecursive = false
+            while cur and cur ~= workspace and cur ~= game and depth < 8 do
+                local okP, hp = pcall(function()
+                    return cur:FindFirstChildOfClass("ProximityPrompt") ~= nil
+                        or cur:FindFirstChildOfClass("ClickDetector") ~= nil
+                end)
+                if okP and hp then return "prompt-ancestor:" .. tostring(cur.Name):sub(1, 24) end
+                if not didModelRecursive and cur:IsA("Model") then
+                    didModelRecursive = true
+                    local okR, hr = pcall(function()
+                        return cur:FindFirstChildWhichIsA("ProximityPrompt", true) ~= nil
+                            or cur:FindFirstChildWhichIsA("ClickDetector", true) ~= nil
+                    end)
+                    if okR and hr then return "prompt-model:" .. tostring(cur.Name):sub(1, 24) end
+                end
+                cur = cur.Parent
+                depth = depth + 1
+            end
+            return nil
+        end
+        local function guiHidden(inst)
+            local okV, vis = pcall(function() return inst.Visible end)
+            if okV and vis == false then return true end
+            local cur, depth = inst, 0
+            while cur and cur ~= game and depth < 12 do
+                if cur:IsA("ScreenGui") or cur:IsA("BillboardGui") or cur:IsA("SurfaceGui") then
+                    local okE, en = pcall(function() return cur.Enabled end)
+                    if okE and en == false then return true end
+                elseif cur:IsA("GuiObject") then
+                    local okV2, v2 = pcall(function() return cur.Visible end)
+                    if okV2 and v2 == false then return true end
+                end
+                cur = cur.Parent
+                depth = depth + 1
+            end
+            return false
+        end
+        local function partHidden(inst)
+            local cur, depth = inst, 0
+            while cur and cur ~= game and depth < 8 do
+                if cur:IsA("BasePart") then
+                    local okT, tr = pcall(function() return cur.Transparency end)
+                    if okT and type(tr) == "number" and tr >= 0.95 then return true end
+                    break
+                end
+                cur = cur.Parent
+                depth = depth + 1
+            end
+            return false
+        end
+        local seenAsset = {}
+        local records = {}
+        -- v20.43.60 (Claude review): use the cached workspaceDescendants()
+        -- list directly (no second 6000-cap walk), start the clock AFTER it,
+        -- and yield cooperatively every >50ms so a full second doesn't freeze.
+        local descs = {}
+        pcall(function() descs = workspaceDescendants() end)
+        local t0 = os.clock()
+        local hitLimit = false
+        local seenInst = 0
+        local visited = 0
+        local pumpAt = os.clock()
+        for _, d in ipairs(descs) do
+            visited = visited + 1
+            if (os.clock() - pumpAt) > 0.05 then yield(); pumpAt = os.clock() end
+            if (os.clock() - t0) > DEADLINE or cancelled() then hitLimit = true; break end
+            if d:IsA("Decal") or d:IsA("Texture") or d:IsA("MeshPart")
+               or d:IsA("ImageLabel") or d:IsA("ImageButton") then
+                seenInst = seenInst + 1
+                local vals = {}
+                pcall(function()
+                    if d:IsA("Decal") or d:IsA("Texture") then
+                        vals[#vals + 1] = { kind = tostring(d.ClassName), raw = d.Texture, prop = "Texture" }
+                    elseif d:IsA("MeshPart") then
+                        vals[#vals + 1] = { kind = "MeshPart", raw = d.MeshId, prop = "MeshId" }
+                        vals[#vals + 1] = { kind = "MeshPart", raw = d.TextureID, prop = "TextureID" }
+                    else
+                        vals[#vals + 1] = { kind = tostring(d.ClassName), raw = d.Image, prop = "Image" }
+                    end
+                end)
+                if #vals > 0 then
+                    local okP, path = pcall(function() return d:GetFullName() end)
+                    path = (okP and type(path) == "string") and path or tostring(d.Name)
+                    local lp = path:lower()
+                    local isGui = d:IsA("ImageLabel") or d:IsA("ImageButton")
+                    -- separate flags so an invisible-part ancestor under a
+                    -- visible GUI is labelled part-invisible, not gui-hidden
+                    local hiddenGui = (isGui and guiHidden(d)) or false
+                    local hiddenPart = partHidden(d)
+                    local hidden = hiddenGui or hiddenPart
+                    local tokHit, tokWhy = pathHits(lp .. " " .. tostring(d.Name or ""):lower())
+                    if not tokHit then
+                        local pname = tostring((d.Parent and d.Parent.Name) or ""):lower()
+                        if pname ~= "" then tokHit, tokWhy = pathHits(pname) end
+                    end
+                    local skip = _baIsPlayerNoisePath(lp) or _baIsAdminUiPath(lp)
+                    if not skip then
+                        for _, seg in ipairs(UGC_PATH_NOISE) do
+                            if lp:find(seg, 1, true) then skip = true; break end
+                        end
+                    end
+                    if lp:find("badgeanalyzer", 1, true) then skip = true end
+                    -- v20.43.60 (Claude/DeepSeek review): cheap hidden/token
+                    -- filters FIRST; prompt search only for candidates passing.
+                    if not skip and (hidden or tokHit) then
+                        local whyHidden = nil
+                        if hiddenGui then
+                            whyHidden = "gui-hidden"
+                        elseif hiddenPart then
+                            whyHidden = "part-invisible"
+                        elseif tokHit then
+                            whyHidden = "name-" .. tostring(tokWhy)
+                        end
+                        if whyHidden then
+                            local promptTag = findPromptOnChain(d)
+                            if promptTag then
+                                local badgeTok = (tokWhy == "badge-token")
+                                for _, v in ipairs(vals) do
+                                    local id = hcpAssetIdOf(v.raw)
+                                    if id then
+                                        local rec = seenAsset[id]
+                                        if rec then
+                                            rec.count = rec.count + 1
+                                            if badgeTok then rec.tokenMatch = true end
+                                        elseif #records < 60 then
+                                            local pos = nil
+                                            pcall(function()
+                                                if d:IsA("BasePart") then
+                                                    pos = d.Position
+                                                elseif d:IsA("Model") then
+                                                    pos = hcpParentCenter(d)
+                                                else
+                                                    local anc = d:FindFirstAncestorWhichIsA("BasePart")
+                                                    if anc then pos = anc.Position end
+                                                end
+                                            end)
+                                            rec = {
+                                                id = id, kind = v.kind, prop = v.prop, where = path,
+                                                pos = pos, whyHidden = whyHidden, prompt = promptTag,
+                                                tokenMatch = badgeTok, count = 1,
+                                            }
+                                            seenAsset[id] = rec
+                                            records[#records + 1] = rec
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        if #records == 0 then
+            if hitLimit or visited < #descs then
+                push(string.format("   HIDDEN ASSET IDS: partial scan (visited %d of %d ws instances; 0 matches so far - time limit) - re-run for full coverage",
+                    visited, #descs))
+                push("")
+            end
+            return out
+        end
+        table.sort(records, function(a, b)
+            if a.tokenMatch ~= b.tokenMatch then return a.tokenMatch end
+            if a.count ~= b.count then return a.count > b.count end
+            return tostring(a.where) < tostring(b.where)
+        end)
+        push("============================================================")
+        push("  HIDDEN ASSET IDS (read-only visual asset preview list)     ")
+        push("============================================================")
+        push("   visual asset ids on hidden/interactable objects (Decal/Texture/")
+        push("   MeshPart/ImageLabel/ImageButton) behind a prompt/click-detector")
+        push("   within 8 ancestor levels; hidden = invisible part OR hidden GUI OR")
+        push("   badge/quest-token name. static only - no HTTP, nothing executed.")
+        local partialNote = ""
+        if hitLimit or visited < #descs then
+            partialNote = string.format("  [PARTIAL SCAN: visited %d of %d ws instances - time limit]",
+                visited, #descs)
+        end
+        push(string.format("   candidates scanned: %d · shown: %d (cap %d)%s",
+            seenInst, math.min(#records, CAP), CAP, partialNote))
+        push("")
+        for i = 1, math.min(CAP, #records) do
+            local r = records[i]
+            local posStr = r.pos and string.format("@(%.0f,%.0f,%.0f) ", r.pos.X, r.pos.Y, r.pos.Z) or ""
+            local tokTag = r.tokenMatch and " [badge-token]" or ""
+            local cnt = (r.count or 1) > 1 and string.format(" x%d", r.count) or ""
+            local view = "https://www.roblox.com/library/" .. tostring(r.id)
+            push(string.format("   [%d] [%s] rbxassetid://%s%s  (%s, %s)%s",
+                i, r.kind, r.id, cnt, r.whyHidden, r.prompt, tokTag))
+            push(string.format("        at %s%s", tostring(r.where):sub(1, 80), posStr))
+            push(string.format("        view: %s", view))
+        end
+        if #records > CAP then
+            push(string.format("   ...and %d more hidden asset id(s) not shown", #records - CAP))
+        end
+        push("")
+        return out
+    end
+
     function HiddenContentPredictor.buildReport(opts)
         opts = opts or {}
         -- v20.43.38: time the full HCP scan pass (dominates in FULL mode).
@@ -15898,6 +16173,20 @@ do
             end)
             if okRI and type(riLines) == "table" and #riLines > 0 then
                 for _, line in ipairs(riLines) do push(line) end
+                push("")
+            end
+        end
+
+        -- v20.43.60: HIDDEN ASSET IDS (behind-prompt + visual-only)
+        do
+            local okHA, haLines = pcall(function()
+                if _baPhaseWrap then
+                    return _baPhaseWrap("hcp-hidden-assets", hcpBuildHiddenAssetLines, opts)
+                end
+                return hcpBuildHiddenAssetLines(opts)
+            end)
+            if okHA and type(haLines) == "table" and #haLines > 0 then
+                for _, line in ipairs(haLines) do push(line) end
                 push("")
             end
         end
@@ -28801,6 +29090,7 @@ local function buildGui()
                     lite = LITE_MODE == true,
                     cancelled = cancelled,
                     skipRemoteResolution = hcpSkipRemote,
+                    badgeTokens = scanTokens,
                 })
             end)
             if okHCP and type(hcpText) == "string" and #hcpText > 0 then

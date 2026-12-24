@@ -353,6 +353,44 @@
                lastFullReport (Deep Analyze report) because net/state buffers are
                separate and only rendered by DUMP NET / DUMP STATE. Also keeps
                existing liveLog section when no lastFullReport. No other changes.
+    v20.43.65: (OpenCode-lane) bug fixes from the v20.43.64 in-game reports:
+               - WorldHintScanner junk-code filter: new WorldHintScanner.
+                 _isJunkHint applied centrally in scan push() and topCodes(),
+                 with session player context built once per scan/call (Name +
+                 DisplayName exact case-insensitive; players who left stay in
+                 the session set; all-digit names ignored so DisplayName "4821"
+                 never hides a sign "4821"). Player-name matching applies ONLY
+                 to name-code / value-instance / attribute / gui-text kinds and
+                 NEVER the 'token' field or hint-prop/decal/asset-ref/ordered-
+                 sequence (DisplayName "Sign"/"Door" cannot hide signs/doors).
+                 Never collect code candidates from (a) exact player names
+                 (player "red" does not hide "redkey42"), (b) anything under
+                 Players.* or inside a model that IS some player's .Character
+                 (never Workspace.PlayersLobby or other word matches), (c)
+                 creator/ProjectileCreator values, (d) ClassicHotbarSequence /
+                 hotbar values only. Fixes Rocket Arena suggesting tool hotbar
+                 attrs (1502/1542/1507/1555 etc) and player names as passcodes;
+                 leads, ranked code candidates and UNRELATED GLOBAL DATA all use
+                 the clean hint list. Real map signs/decals/ordered sequences
+                 still pass.
+               - Attribute keys starting with '$' keep the old drop rule EXCEPT
+                 keys containing code/pass/pin/key/answer (so $AttributeCode =
+                 4821 on a map keypad survives). Value-instance path unchanged.
+               - Named attribute filter `_BA_JUNK_TOOL_ATTRS` + global
+                 `_baIsJunkToolAttr(name)` (strips $attribute prefix, checks
+                 list + hotbar substring; one edit for more tool attrs).
+                 Applied in WorldHintScanner attributes/values AND every
+                 attribute-reading path: ServerShadowInventory, ordered-sibling
+                 detection, HCP surface attributes, passcode attribute search,
+                 player info snapshot, portal origin noise, STATE classifier
+                 and scanStateGates (so tool hotbar state never leaks there).
+               - HIDDEN ASSET IDS: when 0 matches and the scan finished it
+                 prints `HIDDEN ASSET IDS: none found (checked N objects)`;
+                 a time-limited/cancelled scan prints only the existing partial-
+                 scan line (no misleading 'none found' when it didn't finish).
+               - VALUE-INSTANCE scan also skips Players.* paths, creator names
+                 and _baIsJunkToolAttr names at the source.
+               No other behavior changes; no new top-level locals.
     v20.43.64: (OpenCode-lane) lag fix behind a switch: coalesce FULL-mode
                yields in the four script scan passes (scanScripts,
                scanSemantic, scanBadgeGraph, extractTriggers). Each loop now
@@ -1320,7 +1358,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.43.64"
+local ANALYZER_VERSION = "v20.43.65"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -8111,7 +8149,7 @@ function ServerShadowInventory.scan(opts)
                         local attrLow = tostring(aName):lower()
                         local attrTok = ServerShadowInventory._nameMatch(attrLow)
                         local matchKw = nameTok or attrTok
-                        if matchKw then
+                        if matchKw and not (_baIsJunkToolAttr and _baIsJunkToolAttr(aName)) then
                             local okP, path = pcall(function() return n:GetFullName() end)
                             local kwTag
                             if nameTok and attrTok then
@@ -8558,7 +8596,17 @@ function WorldHintScanner.scan(opts)
     local worldTexts = {}
     local worldTextOrder = {}
     hints.worldTexts = worldTextOrder
+    -- v20.43.65: build player name/character context ONCE per scan.
+    local scanPlayerNames, scanCharPaths = WorldHintScanner._playerContext()
     local function push(entry)
+        -- v20.43.65: never collect code candidates from player names, Players.*
+        -- or player characters, creator/ProjectileCreator values, or
+        -- ClassicHotbarSequence/hotbar values. Applied before storage so leads,
+        -- ranked code candidates and UNRELATED GLOBAL DATA are all clean.
+        if WorldHintScanner._isJunkHint
+           and WorldHintScanner._isJunkHint(entry, scanPlayerNames, scanCharPaths) then
+            return
+        end
         local nameKey = tostring(entry.name or entry.text or entry.value or "")
         local key = (entry.kind or "") .. "|" .. (entry.where or "") .. "|" .. nameKey
         -- v20.21: collapse duplicate Sign/Part hint clusters by name + 5-stud bucket
@@ -8682,9 +8730,18 @@ function WorldHintScanner.scan(opts)
                                 ownerid = true, creatorid = true,
                             }
                             -- engine/replication attrs and body/tool stats are not codes
-                            local engineAttr = kLow:sub(1, 1) == "$"
+                            -- v20.43.65: keep old rule dropping $ attribute KEYS,
+                            -- but let keys containing code/pass/pin/key/answer
+                            -- through (e.g. $AttributeCode = 4821 on a map keypad).
+                            local attrIsCodeLike = kLow:find("code", 1, true) ~= nil
+                                or kLow:find("pass", 1, true) ~= nil
+                                or kLow:find("pin", 1, true) ~= nil
+                                or kLow:find("key", 1, true) ~= nil
+                                or kLow:find("answer", 1, true) ~= nil
+                            local engineAttr = (kLow:sub(1, 1) == "$" and not attrIsCodeLike)
                                 or kLow:find("anim", 1, true) ~= nil
-                                or kLow:find("hotbar", 1, true) ~= nil
+                                or (_baIsJunkToolAttr and _baIsJunkToolAttr(kLow))
+                                or kLow:find("creator", 1, true) ~= nil
                                 or kLow:find("scale", 1, true) ~= nil
                                 or kLow:find("speed", 1, true) ~= nil
                                 or kLow == "arenaid"
@@ -8719,11 +8776,14 @@ function WorldHintScanner.scan(opts)
                         local vPath = d:GetFullName():lower()
                         local statNoise = vPath:find(".characters.", 1, true) ~= nil
                             or vPath:find(".humanoid.", 1, true) ~= nil
+                            or vPath:find("^players%.") ~= nil
                             or nLow:find("health", 1, true) ~= nil
                             or nLow:find("energy", 1, true) ~= nil
                             or nLow:find("mana", 1, true) ~= nil
                             or nLow:find("scale", 1, true) ~= nil
                             or nLow:find("speed", 1, true) ~= nil
+                            or nLow:find("creator", 1, true) ~= nil
+                            or (_baIsJunkToolAttr and _baIsJunkToolAttr(nLow))
                         local isQuestKey = false
                         for _, qk in ipairs(QUESTY_ATTR_KEYS) do
                             if nLow:find(qk, 1, true) then isQuestKey = true; break end
@@ -8842,7 +8902,8 @@ function WorldHintScanner.scan(opts)
                             if type(attrs) ~= "table" then return nil end
                             for k, v in pairs(attrs) do
                                 local kL = tostring(k):lower()
-                                if kL:find("letter") or kL:find("digit") or kL:find("char") then
+                                if not (_baIsJunkToolAttr and _baIsJunkToolAttr(k))
+                                   and (kL:find("letter") or kL:find("digit") or kL:find("char")) then
                                     return tostring(v)
                                 end
                             end
@@ -9042,6 +9103,116 @@ function WorldHintScanner.scan(opts)
     return hints
 end
 
+-- v20.43.65: session player context + shared junk filter for WorldHintScanner
+-- hints / code candidates. Claude's Rocket Arena report showed tool hotbar attrs
+-- (ClassicHotbarSequence), ProjectileCreator values and live player names being
+-- suggested as passcodes. Filter at collection so leads, ranked code list and
+-- UNRELATED list are clean, without hiding real map codes.
+-- Player names are exact matches only (Name or DisplayName, case-insensitive),
+-- accumulated across the session so players who left still count. Character
+-- paths are only models that ARE some player's .Character (never a map folder
+-- like Workspace.PlayersLobby). Only ClassicHotbarSequence/hotbar attrs are
+-- dropped - a map keypad's $AttributeCode = 4821 survives.
+WorldHintScanner._seenPlayerNames = {}
+WorldHintScanner._seenCharPaths = {}
+-- Player-tool state attributes that must never be treated as map clues, codes,
+-- or state gates. One edit here if more tool attrs appear (e.g. ToolDamage,
+-- Ammo, HotbarSlot - hotbar substring already catches slots).
+-- $AttributeClassicHotbarSequence is normalized by stripping $attribute.
+_BA_JUNK_TOOL_ATTRS = {
+    classichotbarsequence = true,
+}
+function _baIsJunkToolAttr(name)
+    local low = tostring(name or ""):lower()
+    low = (low:gsub("^%$attribute", ""))
+    if _BA_JUNK_TOOL_ATTRS[low] then return true end
+    if low:find("hotbar", 1, true) then return true end
+    return false
+end
+_BA_PLAYERNAME_HINT_KINDS = {
+    ["name-code"] = true, ["value-instance"] = true,
+    ["attribute"] = true, ["gui-text"] = true,
+}
+function WorldHintScanner._playerContext()
+    local names = WorldHintScanner._seenPlayerNames
+    local chars = WorldHintScanner._seenCharPaths
+    pcall(function()
+        local function addName(raw)
+            if type(raw) ~= "string" or raw == "" then return end
+            local low = raw:lower()
+            -- never treat an all-digit name as a player name (DisplayName "4821"
+            -- must not hide a real sign that says 4821).
+            if low:match("^%d+$") then return end
+            names[low] = true
+        end
+        local function addPlayer(pl)
+            if not pl then return end
+            addName(tostring(pl.Name or ""))
+            local okd, dn = pcall(function() return pl.DisplayName end)
+            if okd then addName(type(dn) == "string" and dn or nil) end
+            local okc, ch = pcall(function() return pl.Character end)
+            if okc and ch then
+                local okf, fn = pcall(function() return ch:GetFullName() end)
+                if okf and type(fn) == "string" and fn ~= "" then chars[fn:lower()] = true end
+            end
+        end
+        for _, pl in ipairs(Players:GetPlayers()) do addPlayer(pl) end
+        local lp = LocalPlayer or (Players and Players.LocalPlayer) or nil
+        if lp then addPlayer(lp) end
+    end)
+    return names, chars
+end
+
+function WorldHintScanner._isJunkHint(h, nameSet, charSet)
+    if type(h) ~= "table" then return false end
+    if not nameSet or not charSet then
+        local n, c = WorldHintScanner._playerContext()
+        nameSet = nameSet or n
+        charSet = charSet or c
+    end
+    local function isPlayerNameText(s)
+        if type(s) ~= "string" or s == "" then return false end
+        return nameSet[s:lower()] == true
+    end
+    local whereRaw = tostring(h.where or h.parentPath or "")
+    local wl = whereRaw:lower()
+    -- (b) anything inside the Players service (Backpack, PlayerScripts, etc.)
+    if wl == "players" or wl:sub(1, 8) == "players." then return true end
+    -- inside a model that IS some player's .Character (exact full-name prefix).
+    -- Do NOT match by the word 'players' anywhere else (Workspace.PlayersLobby ok).
+    if wl ~= "" then
+        for cp in pairs(charSet) do
+            if wl == cp or wl:sub(1, #cp + 1) == cp .. "." then return true end
+        end
+    end
+    local kind = tostring(h.kind or "")
+    local nmLow = tostring(h.name or ""):lower()
+    local attrLow = tostring(h.attr or ""):lower()
+    if kind == "attribute" then
+        if (_baIsJunkToolAttr and _baIsJunkToolAttr(attrLow))
+           or attrLow:find("creator", 1, true) then
+            return true
+        end
+    end
+    if kind == "value-instance" then
+        if nmLow:find("creator", 1, true)
+           or (_baIsJunkToolAttr and _baIsJunkToolAttr(nmLow)) then
+            return true
+        end
+    end
+    -- Player names only apply to these hint kinds; never the 'token' field and
+    -- never hint-prop / decal / asset-ref / ordered-sequence (DisplayName "Sign"
+    -- or "Door" must not hide every sign/door hint).
+    if _BA_PLAYERNAME_HINT_KINDS and _BA_PLAYERNAME_HINT_KINDS[kind] then
+        for _, field in ipairs({ "text", "value", "name", "concat" }) do
+            local fv = h[field]
+            if type(fv) == "string" and isPlayerNameText(fv) then return true end
+            if type(fv) == "number" and isPlayerNameText(tostring(fv)) then return true end
+        end
+    end
+    return false
+end
+
 -- Ranks hint shapes for Synthesize.
 WorldHintScanner.SHAPE_RANK = {
     numeric = 10, ["code-caps"] = 9, ["alnum-code"] = 8, base64 = 7,
@@ -9058,11 +9229,14 @@ function WorldHintScanner.topCodes(hints, max)
     }
     local ranked = {}
     local seen = {}
+    -- v20.43.65: player context built once per topCodes call.
+    local codePlayerNames, codeCharPaths = WorldHintScanner._playerContext()
     for _, h in ipairs(hints) do
         local shape = h.shape or h.nameShape
         local rank = (WorldHintScanner.SHAPE_RANK[shape] or 0)
         if rank >= 7 then
-            local skip = false
+            local skip = (WorldHintScanner._isJunkHint
+                and WorldHintScanner._isJunkHint(h, codePlayerNames, codeCharPaths)) or false
             -- v20.20.4: BasePart/Model/Folder Name values are labels, not
             -- passcodes (BoxPile1, ZegroroQPL2, HumanoidRootPart, ...).
             -- Only text that was actually rendered or typed belongs here.
@@ -15366,7 +15540,8 @@ do
                                     for k, v in pairs(attrs) do
                                         local kl = tostring(k):lower()
                                         local tv = type(v)
-                                        if tv == "string" or tv == "number" or tv == "boolean" then
+                                        if not (_baIsJunkToolAttr and _baIsJunkToolAttr(k))
+                                           and (tv == "string" or tv == "number" or tv == "boolean") then
                                             for _, kw in ipairs(_HCP_SURF_ATTR) do
                                                 if kl:find(kw, 1, true) then
                                                     local vs = tostring(v)
@@ -16585,8 +16760,11 @@ do
             if hitLimit or visited < #descs then
                 push(string.format("   HIDDEN ASSET IDS: partial scan (visited %d of %d ws instances; 0 matches so far - time limit)",
                     visited, #descs))
-                push("")
+            else
+                -- v20.43.65: emit zero-match line only when the scan finished.
+                push(string.format("   HIDDEN ASSET IDS: none found (checked %d objects)", visited))
             end
+            push("")
             return out
         end
         table.sort(records, function(a, b)
@@ -17108,7 +17286,7 @@ function discoverFromInstances(progress, cancelled)
             local ok, attrs = pcall(function() return d:GetAttributes() end)
             if ok and attrs then
                 for k, v in pairs(attrs) do
-                    if nameMatches(k) then
+                    if nameMatches(k) and not (_baIsJunkToolAttr and _baIsJunkToolAttr(k)) then
                         if type(v) == "number" then
                             record(tostring(v), "attr:" .. d:GetFullName() .. "@" .. k)
                         elseif type(v) == "string" then
@@ -18258,12 +18436,14 @@ function probePlayerInventoryAndState()
     end
     -- player attributes — flag anything that looks like a quest flag
     for k, v in pairs(lp:GetAttributes() or {}) do
-        table.insert(out.attributes, { key = k, value = tostring(v):sub(1, 60) })
-        local lk = k:lower()
-        if lk:find("has") or lk:find("obtained") or lk:find("found")
-           or lk:find("complete") or lk:find("done") or lk:find("unlock")
-           or lk:find("quest") or lk:find("step") or lk:find("progress") then
-            table.insert(out.questFlags, { key = k, value = tostring(v):sub(1, 60) })
+        if not (_baIsJunkToolAttr and _baIsJunkToolAttr(k)) then
+            table.insert(out.attributes, { key = k, value = tostring(v):sub(1, 60) })
+            local lk = k:lower()
+            if lk:find("has") or lk:find("obtained") or lk:find("found")
+               or lk:find("complete") or lk:find("done") or lk:find("unlock")
+               or lk:find("quest") or lk:find("step") or lk:find("progress") then
+                table.insert(out.questFlags, { key = k, value = tostring(v):sub(1, 60) })
+            end
         end
     end
     -- leaderstats
@@ -18483,12 +18663,14 @@ function scanInvisibleItems(cancelled)
                         if type(attrs) == "table" then
                             for k, v in pairs(attrs) do
                                 local kv = (tostring(k) .. " " .. tostring(v)):lower()
+                                if not (_baIsJunkToolAttr and _baIsJunkToolAttr(k)) then
                                 if kv:find("quest", 1, true) or kv:find("secret", 1, true)
                                    or kv:find("key", 1, true) or kv:find("code", 1, true)
                                    or kv:find("hint", 1, true) or kv:find("trigger", 1, true)
                                    or kv:find("collect", 1, true) or kv:find("relic", 1, true)
                                    or kv:find("puzzle", 1, true) or kv:find("clue", 1, true) then
                                     relevantSig = true; break
+                                end
                                 end
                             end
                         end
@@ -22428,9 +22610,10 @@ local function buildGui()
         if ok and attrs then
             for k, _ in pairs(attrs) do
                 local lk = tostring(k):lower()
-                if lk:find("quest") or lk:find("stage") or lk:find("step")
+                if not (_baIsJunkToolAttr and _baIsJunkToolAttr(k))
+                   and (lk:find("quest") or lk:find("stage") or lk:find("step")
                    or lk:find("badge") or lk:find("complete") or lk:find("claim")
-                   or lk:find("unlock") or lk:find("progress") then
+                   or lk:find("unlock") or lk:find("progress")) then
                     return "STATE"
                 end
             end
@@ -27391,9 +27574,11 @@ local function buildGui()
             local ok, a = pcall(function() return inst:GetAttributes() end)
             if ok and a then
                 for k, v in pairs(a) do
-                    table.insert(gates.attributes, {
-                        name = tostring(k), value = tostring(v), where = label,
-                    })
+                    if not (_baIsJunkToolAttr and _baIsJunkToolAttr(k)) then
+                        table.insert(gates.attributes, {
+                            name = tostring(k), value = tostring(v), where = label,
+                        })
+                    end
                 end
             end
         end

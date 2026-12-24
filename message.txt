@@ -353,6 +353,18 @@
                lastFullReport (Deep Analyze report) because net/state buffers are
                separate and only rendered by DUMP NET / DUMP STATE. Also keeps
                existing liveLog section when no lastFullReport. No other changes.
+    v20.43.61: (OpenCode-lane) LITE-skip definitional fix in the four script
+               scan passes (scanScripts, scanSemantic, scanBadgeGraph,
+               extractTriggers). In LITE, safeSource() returns nil, so all
+               matches are built inside `if src then` and the results are
+               always empty - yet each loop still walked every script,
+               called progress every PROGRESS_EVERY, and called yield() once
+               per script. Each function now returns its empty result table
+               immediately when LITE_MODE is set, before the loop. FULL mode
+               is completely untouched (still one yield per script there -
+               that coalescing change is v20.43.62, waiting on FULL-mode
+               PHASE TIMINGS). No behavior change to any result. No new
+               top-level locals.
     v20.43.60: (OpenCode-lane) HIDDEN ASSET IDS report section (user idea;
                Qwen/DeepSeek/Claude locked spec; first Reach-axis cycle-3
                feature). New HCP builder hcpBuildHiddenAssetLines, dispatched
@@ -361,9 +373,10 @@
                - classes: Decal, Texture, MeshPart (MeshId + TextureID),
                  ImageLabel, ImageButton. No Sound/Animation/VFX classes.
                - behind-prompt gate: ProximityPrompt or ClickDetector (incl.
-                 blank prompts) on the asset itself, any direct child, or any
-                 ancestor's direct child within 8 levels (+ recursive nearby
-                 lookup for the first 3 ancestor levels); requires match.
+                 blank prompts) on the asset itself, any direct child, or an
+                 ancestor's direct child within 8 levels; one recursive lookup
+                 inside the nearest Model ancestor only (never workspace/ or a
+                 Folder); prompt required.
                - three-way hidden check: invisible BasePart ancestor
                  (Transparency >= 0.95) OR hidden GUI (Visible=false /
                  Enabled=false ancestor) OR path/name/parent-name matches a
@@ -1216,7 +1229,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.43.60"
+local ANALYZER_VERSION = "v20.43.61"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -17095,6 +17108,9 @@ local function scanScripts(badgeId, scripts, progress, cancelled)
     local idStr = tostring(badgeId)
     local hits = {}
     local t0 = os.clock()
+    -- v20.43.61: LITE skips script scanning (safeSource returns nil in LITE);
+    -- returning here avoids iterating scripts + yielding once per script for nothing.
+    if LITE_MODE then return hits end
     for i, s in ipairs(scripts) do
         if cancelled() then return hits end
         if (os.clock() - t0) > 30 then break end
@@ -17125,6 +17141,8 @@ function scanSemantic(tokens, scripts, progress, cancelled)
     local trigger_patterns = { "AwardBadge", "UserHasBadge", "BadgeService", "FireServer", "InvokeServer" }
     local hits = {}
     local t0 = os.clock()
+    -- v20.43.61: LITE skips script scanning (safeSource returns nil in LITE).
+    if LITE_MODE then return hits end
     -- v20.20.2: generic admin/chat frameworks ship FireServer/InvokeServer and
     -- flood semantic matches ("PlaceItem", "Chaser", "Clone"). Skip by path.
     local function _skipSemanticPath(p)
@@ -17195,6 +17213,8 @@ end
 function scanBadgeGraph(scripts, progress, cancelled)
     local graph = {}
     local t0 = os.clock()
+    -- v20.43.61: LITE skips script scanning (safeSource returns nil in LITE).
+    if LITE_MODE then return graph end
     local function record(id, where)
         id = tonumber(id)
         if not id or id < 1e8 then return end
@@ -17275,6 +17295,8 @@ function extractTriggers(badgeId, scripts, progress, cancelled)
     local idStr = tostring(badgeId)
     local triggers = {}
     local t0 = os.clock()
+    -- v20.43.61: LITE skips script scanning (safeSource returns nil in LITE).
+    if LITE_MODE then return triggers end
     for i, s in ipairs(scripts) do
         if cancelled() then return triggers end
         if (os.clock() - t0) > 10 then break end

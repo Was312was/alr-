@@ -353,6 +353,31 @@
                lastFullReport (Deep Analyze report) because net/state buffers are
                separate and only rendered by DUMP NET / DUMP STATE. Also keeps
                existing liveLog section when no lastFullReport. No other changes.
+    v20.43.64: (OpenCode-lane) lag fix behind a switch: coalesce FULL-mode
+               yields in the four script scan passes (scanScripts,
+               scanSemantic, scanBadgeGraph, extractTriggers). Each loop now
+               yields only when (os.clock() - pumpAt) >= pumpEvery, where
+               pumpEvery = tonumber(_G.BA_PUMP_EVERY) or 0.05 (seconds).
+               Default 0.05 = at most one yield per 50ms per loop;
+               _G.BA_PUMP_EVERY = 0 pauses after every script exactly like
+               .61-.63 (same-version baseline comparison). PHASE TIMINGS MODE
+               line now prints pumpEvery value next to MODE so runs are
+               distinguishable. Speedup is NOT measured yet (awaiting real
+               in-game FULL-mode PHASE TIMINGS). Trade-off: game can feel
+               choppier during those four scans (up to about 50ms of work
+               per frame, roughly 20 fps); set _G.BA_PUMP_EVERY = 0 to pause
+               after every script, or a smaller value (e.g. 0.02) to reduce
+               per-frame work. Time limits (30/15/10/10s), cancel checks,
+               progress calls and LITE early returns are unchanged.
+               Scan results unchanged, but less waiting per script can mean
+               MORE scripts get scanned before the time limits in big games.
+               Fair comparison (same version/session/game/badge, FULL mode,
+               do NOT re-exec between runs - sourceCache warms on run 1):
+               1) Deep Analyze once, ignore timing (warm-up);
+               2) _G.BA_PUMP_EVERY = 0, Deep Analyze -> PHASE TIMINGS (old way);
+               3) _G.BA_PUMP_EVERY = nil, Deep Analyze -> PHASE TIMINGS (new way).
+               MODE line prints pumpEvery=0 vs pumpEvery=0.05. No new top-level
+               locals.
     v20.43.63: (OpenCode-lane) cleanup after H5 review + .62 known miss:
                - hcpCanonRemotePath: removed the guid<digit> word-strip rule
                  (it mangled normal names like MyGuid2Folder / Guid2Folder
@@ -1295,7 +1320,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.43.63"
+local ANALYZER_VERSION = "v20.43.64"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -1669,7 +1694,8 @@ function _baFormatPhaseTimings()
     local okMode, modeLine = pcall(function()
         local mode = LITE_MODE and "LITE" or "FULL"
         local reason = tostring(LITE_MODE_REASON or "unknown")
-        return string.format("  MODE: %s (reason=%s)", mode, reason)
+        local pumpEvery = tonumber(_G.BA_PUMP_EVERY) or 0.05
+        return string.format("  MODE: %s (reason=%s, pumpEvery=%s)", mode, reason, tostring(pumpEvery))
     end)
     if okMode and type(modeLine) == "string" then
         lines[#lines + 1] = modeLine
@@ -17856,12 +17882,14 @@ local function scanScripts(badgeId, scripts, progress, cancelled)
     -- v20.43.61: LITE skips script scanning (safeSource returns nil in LITE);
     -- returning here avoids iterating scripts + yielding once per script for nothing.
     if LITE_MODE then return hits end
+    local pumpEvery = tonumber(_G.BA_PUMP_EVERY) or 0.05
+    local pumpAt = os.clock()
     for i, s in ipairs(scripts) do
         if cancelled() then return hits end
         if (os.clock() - t0) > 30 then break end
         if progress and i % PROGRESS_EVERY == 0 then progress(i, #scripts) end
         local src = safeSource(s)
-        yield()
+        if (os.clock() - pumpAt) >= pumpEvery then yield(); pumpAt = os.clock() end
         if src then
             local pos = src:find(idStr, 1, true)
             while pos do
@@ -17888,6 +17916,8 @@ function scanSemantic(tokens, scripts, progress, cancelled)
     local t0 = os.clock()
     -- v20.43.61: LITE skips script scanning (safeSource returns nil in LITE).
     if LITE_MODE then return hits end
+    local pumpEvery = tonumber(_G.BA_PUMP_EVERY) or 0.05
+    local pumpAt = os.clock()
     -- v20.20.2: generic admin/chat frameworks ship FireServer/InvokeServer and
     -- flood semantic matches ("PlaceItem", "Chaser", "Clone"). Skip by path.
     local function _skipSemanticPath(p)
@@ -17908,7 +17938,7 @@ function scanSemantic(tokens, scripts, progress, cancelled)
         if progress and i % PROGRESS_EVERY == 0 then progress(i, #scripts) end
         if not _skipSemanticPath(s:GetFullName()) then
         local src = safeSource(s)
-        yield()
+        if (os.clock() - pumpAt) >= pumpEvery then yield(); pumpAt = os.clock() end
         if src then
             local lower = src:lower()
             local matchedTokens = {}
@@ -17960,6 +17990,8 @@ function scanBadgeGraph(scripts, progress, cancelled)
     local t0 = os.clock()
     -- v20.43.61: LITE skips script scanning (safeSource returns nil in LITE).
     if LITE_MODE then return graph end
+    local pumpEvery = tonumber(_G.BA_PUMP_EVERY) or 0.05
+    local pumpAt = os.clock()
     local function record(id, where)
         id = tonumber(id)
         if not id or id < 1e8 then return end
@@ -17972,7 +18004,7 @@ function scanBadgeGraph(scripts, progress, cancelled)
         if (os.clock() - t0) > 10 then break end
         if progress and i % PROGRESS_EVERY == 0 then progress(i, #scripts) end
         local src = safeSource(s)
-        yield()
+        if (os.clock() - pumpAt) >= pumpEvery then yield(); pumpAt = os.clock() end
         if src then
             for match in src:gmatch("AwardBadge[A-Za-z]*%s*%([^%)]*(%d+)") do record(match, s:GetFullName()) end
             for match in src:gmatch("UserHasBadge[A-Za-z]*%s*%([^%)]*(%d+)") do record(match, s:GetFullName()) end
@@ -18042,12 +18074,14 @@ function extractTriggers(badgeId, scripts, progress, cancelled)
     local t0 = os.clock()
     -- v20.43.61: LITE skips script scanning (safeSource returns nil in LITE).
     if LITE_MODE then return triggers end
+    local pumpEvery = tonumber(_G.BA_PUMP_EVERY) or 0.05
+    local pumpAt = os.clock()
     for i, s in ipairs(scripts) do
         if cancelled() then return triggers end
         if (os.clock() - t0) > 10 then break end
         if progress and i % PROGRESS_EVERY == 0 then progress(i, #scripts) end
         local src = safeSource(s)
-        yield()
+        if (os.clock() - pumpAt) >= pumpEvery then yield(); pumpAt = os.clock() end
         if src and src:find(idStr, 1, true) then
             for award in src:gmatch("AwardBadge%s*%b()") do
                 if award:find(idStr, 1, true) then

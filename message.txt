@@ -353,6 +353,28 @@
                lastFullReport (Deep Analyze report) because net/state buffers are
                separate and only rendered by DUMP NET / DUMP STATE. Also keeps
                existing liveLog section when no lastFullReport. No other changes.
+    v20.43.66: (OpenCode-lane) small report fixes from the v20.43.64/.65 run set:
+               - LITE refusal message now explains the switch: "set
+                 _G.BA_LITE=false (false requires the allowlist file), or for
+                 small games set _G.BA_LITE = nil (auto; picks FULL when the map
+                 is under 35k instances, scripts under 800 and no recent crash),
+                 then Deep Analyze again." Allowlist rule unchanged (FULL with
+                 false still requires PlaceId in full_mode_allowlist.json).
+               - Remote Inventory script dedupe: canonical key maps all three
+                 mirrored pairs to one identity (Players.<me>.PlayerScripts.X ==
+                 StarterPlayer.StarterPlayerScripts.X; Players.<me>.PlayerGui.X ==
+                 StarterGui.X; Players.<me>.Backpack.X == StarterPack.X). Calls
+                 show once when canonical key + line + method + argument text
+                 match; same dedupe for weaker mentions and ambiguous notes.
+                 Display prefers the runtime Players.<me> path (what the player
+                 can inspect) over the Starter* template.
+               - Remote Inventory sort tiers: (1) linked remotes with >=1
+                 fire/invoke/listen link (a linked winter remote is tier 1),
+                 (2) unlinked winter-keyword remotes, (3) rest; uses desc inside
+                 tier, original order tie-break. Counts reported in header
+                 (linked / winter-tier / rest) and footer (showing X of Y: ...),
+                 fixing World // Zero where 37 winter remotes filled all 20 slots.
+               No other behavior changes; no new top-level locals.
     v20.43.65: (OpenCode-lane) bug fixes from the v20.43.64 in-game reports:
                - WorldHintScanner junk-code filter: new WorldHintScanner.
                  _isJunkHint applied centrally in scan push() and topCodes(),
@@ -1358,7 +1380,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.43.65"
+local ANALYZER_VERSION = "v20.43.66"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -16170,6 +16192,40 @@ do
         local t0 = os.clock()
         local cancelled = opts.cancelled or function() return false end
 
+        -- v20.43.66: canonical script key + runtime display path for dedupe.
+        -- Roblox mirrors the same script under Players.<me>.PlayerScripts.X and
+        -- StarterPlayer.StarterPlayerScripts.X (also PlayerGui vs StarterGui,
+        -- Backpack vs StarterPack); all three pairs share the same key, and the
+        -- displayed path prefers the runtime Players.<me> path the user can see.
+        local lpRuntimeName = nil
+        pcall(function()
+            lpRuntimeName = (LocalPlayer and LocalPlayer.Name)
+                or (Players and Players.LocalPlayer and Players.LocalPlayer.Name) or nil
+        end)
+        local function hcpCanonScriptPath(name)
+            local s = tostring(name or "")
+            local _pname, rest = s:match("^Players%.([^%.]+)%.PlayerScripts%.(.+)$")
+            if rest then return "StarterPlayer.StarterPlayerScripts." .. rest, s end
+            _pname, rest = s:match("^Players%.([^%.]+)%.PlayerGui%.(.+)$")
+            if rest then return "StarterGui." .. rest, s end
+            _pname, rest = s:match("^Players%.([^%.]+)%.Backpack%.(.+)$")
+            if rest then return "StarterPack." .. rest, s end
+            rest = s:match("^StarterPlayer%.StarterPlayerScripts%.(.+)$")
+            if rest then
+                return s, (lpRuntimeName and ("Players." .. tostring(lpRuntimeName) .. ".PlayerScripts." .. rest) or s)
+            end
+            rest = s:match("^StarterGui%.(.+)$")
+            if rest then
+                return s, (lpRuntimeName and ("Players." .. tostring(lpRuntimeName) .. ".PlayerGui." .. rest) or s)
+            end
+            rest = s:match("^StarterPack%.(.+)$")
+            if rest then
+                return s, (lpRuntimeName and ("Players." .. tostring(lpRuntimeName) .. ".Backpack." .. rest) or s)
+            end
+            return s, s
+        end
+
+        local seenUse = {}
         local pumpAt = os.clock()
         for _, inst in ipairs(selected) do
             if (os.clock() - pumpAt) > 0.05 then yield(); pumpAt = os.clock() end
@@ -16179,6 +16235,7 @@ do
             end
             local okName, fullName = pcall(function() return inst:GetFullName() end)
             if not okName or type(fullName) ~= "string" then fullName = tostring(inst.Name) end
+            local canonKey, displayName = hcpCanonScriptPath(fullName)
             local src = hcpDefaultGetSource(inst, dummyStats)
             if type(src) == "string" and #src > 0 then
                 -- v20.43.62 (H5, Claude/DeepSeek review): chronological events.
@@ -16335,11 +16392,13 @@ do
                     end
                     return nil
                 end
-                local seenUse, scriptUsedRecs = {}, {}
+                local scriptUsedRecs = {}
                 local function addUsage(rec, kind, method, s, srcText, args)
                     local line = hcpLineOf(srcText, s)
-                    local key = kind .. "|" .. tostring(rec.path) .. "|" .. tostring(fullName)
-                        .. "|" .. tostring(line) .. "|" .. method
+                    -- v20.43.66: one entry per canonical script + line + method +
+                    -- argument text; duplicate Player/Starter copies collapse.
+                    local key = kind .. "|" .. tostring(rec.path) .. "|" .. canonKey
+                        .. "|" .. tostring(line) .. "|" .. method .. "|" .. tostring(args or "")
                     if seenUse[key] then return end
                     seenUse[key] = true
                     local list = (kind == "fires") and rec.fires or rec.listens
@@ -16353,20 +16412,27 @@ do
                         if preview == "" then preview = nil end
                     end
                     list[#list + 1] = {
-                        script = fullName, line = line, method = method,
+                        script = displayName, line = line, method = method,
                         firstLiteral = firstLiteral, preview = preview,
                     }
                     scriptUsedRecs[rec] = true
                     linkCount = linkCount + 1
-                    mappedPaths[fullName] = true
+                    mappedPaths[canonKey] = true
                 end
                 local function noteAmbiguous(hits, name, s, srcText)
                     local line = hcpLineOf(srcText, s)
                     for _, ar in ipairs(hits or {}) do
                         ar.ambigNotes = ar.ambigNotes or {}
-                        if #ar.ambigNotes < 3 then
+                        local dup = false
+                        for _, ex in ipairs(ar.ambigNotes) do
+                            if ex.key == canonKey and ex.line == line and ex.name == name then
+                                dup = true; break
+                            end
+                        end
+                        if not dup and #ar.ambigNotes < 3 then
                             ar.ambigNotes[#ar.ambigNotes + 1] = {
-                                name = name, count = #hits, script = fullName, line = line,
+                                name = name, count = #hits, script = displayName, key = canonKey,
+                                line = line,
                             }
                         end
                     end
@@ -16449,11 +16515,11 @@ do
                                         local mline = hcpLineOf(src, qs)
                                         local dup = false
                                         for _, ex in ipairs(mrec.mentions) do
-                                            if ex.script == fullName and ex.line == mline then dup = true; break end
+                                            if ex.key == canonKey and ex.line == mline then dup = true; break end
                                         end
                                         if not dup and #mrec.mentions < 3 then
                                             mrec.mentions[#mrec.mentions + 1] = {
-                                                script = fullName, line = mline,
+                                                script = displayName, key = canonKey, line = mline,
                                             }
                                         end
                                     end
@@ -16473,10 +16539,20 @@ do
             if r.winterWord then winterMarked = winterMarked + 1 end
             r.uses = #r.fires + #r.listens
         end
+        -- v20.43.66: sort tiers = (1) confirmed fire/listen links, (2) winter
+        -- keyword remotes without links, (3) rest. A linked winter remote is
+        -- tier 1. Counts reported so sorted-away winter remotes stay visible.
+        local linkedCount, winterTierCount = 0, 0
+        for _, r in ipairs(remotes) do
+            if (r.uses or 0) > 0 then linkedCount = linkedCount + 1
+            elseif r.winterWord ~= nil then winterTierCount = winterTierCount + 1 end
+        end
+        local restTierCount = #remotes - linkedCount - winterTierCount
         table.sort(remotes, function(a, b)
-            local aw, bw = a.winterWord ~= nil, b.winterWord ~= nil
-            if aw ~= bw then return aw end
-            if a.uses ~= b.uses then return a.uses > b.uses end
+            local ta = ((a.uses or 0) > 0) and 0 or ((a.winterWord ~= nil) and 1 or 2)
+            local tb = ((b.uses or 0) > 0) and 0 or ((b.winterWord ~= nil) and 1 or 2)
+            if ta ~= tb then return ta < tb end
+            if (a.uses or 0) ~= (b.uses or 0) then return (a.uses or 0) > (b.uses or 0) end
             return (a._ord or 0) < (b._ord or 0)
         end)
 
@@ -16486,8 +16562,8 @@ do
         push("   every RemoteEvent/RemoteFunction/Unreliable/Bindable under ReplicatedStorage,")
         push("   mapped to client scripts that fire/invoke/listen + first literal args.")
         push("   observation only — no remote firing; trigger interactions by hand.")
-        push(string.format("   remotes: %d unique · GUID-dup trees collapsed: %d · mapped client scripts: %d · usage links: %d · winter-marked: %d%s",
-            #remotes, dupeTrees, mappedScripts, linkCount, winterMarked,
+        push(string.format("   remotes: %d unique · GUID-dup trees collapsed: %d · mapped client scripts: %d · usage links: %d · linked: %d · winter-tier: %d · rest: %d · winter-marked: %d%s",
+            #remotes, dupeTrees, mappedScripts, linkCount, linkedCount, winterTierCount, restTierCount, winterMarked,
             budgetCut and " · budget cut" or ""))
         push("   weaker 'name mentioned' lines are quoted-string mentions only — not confirmed calls.")
         push("")
@@ -16496,8 +16572,8 @@ do
         for i, r in ipairs(remotes) do
             if i > maxShow or i > displayPool then
                 local shownCount = math.min(maxShow, displayPool)
-                push(string.format("   ...and %d more remote(s) not shown (showing %d of %d remotes; display pool %d)",
-                    #remotes - shownCount, shownCount, #remotes, 400))
+                push(string.format("   ...and %d more remote(s) not shown (showing %d of %d remotes: %d linked, %d winter-tier, %d rest; display pool %d)",
+                    #remotes - shownCount, shownCount, #remotes, linkedCount, winterTierCount, restTierCount, 400))
                 break
             end
             local winterTag = r.winterWord and ("  [winter-event keyword: " .. tostring(r.winterWord) .. "]") or ""
@@ -30617,7 +30693,9 @@ local function buildGui()
                 end
                 push("   ⚡ LITE MODE (" .. liteWhy .. ") — decompile + GC scans skipped. " ..
                     "script-defined route logic was NOT read; to allow FULL mode add this PlaceId to "
-                    .. FULL_MODE_ALLOWLIST_PATH .. " and set _G.BA_LITE=false, then Deep Analyze again.")
+                    .. FULL_MODE_ALLOWLIST_PATH .. " and set _G.BA_LITE=false (false requires the allowlist file), "
+                    .. "or for small games set _G.BA_LITE = nil (auto; picks FULL when the map is under 35k "
+                    .. "instances, scripts under 800 and no recent crash), then Deep Analyze again.")
             elseif LITE_MODE_REASON == "forced-full-allowlisted" then
                 push("   ⚡ FULL MODE (user-allowlisted PlaceId " .. tostring(PlaceId) .. ") — decompile + GC scans active.")
             end

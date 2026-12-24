@@ -353,6 +353,24 @@
                lastFullReport (Deep Analyze report) because net/state buffers are
                separate and only rendered by DUMP NET / DUMP STATE. Also keeps
                existing liveLog section when no lastFullReport. No other changes.
+    v20.43.59: (OpenCode-lane) SPAWN WATCH panel ownership model (DeepSeek/
+               Claude follow-up to .58): new global _baDetailOwner ("spawnwatch"
+               while the live feed owns the detail panel; "dumpspawns" after
+               DUMP SPAWNS; "paused" when another tool wrote the panel; nil on
+               stop / Deep Analyze start). Live loop stays alive while armed
+               but writes only when owner == "spawnwatch"; if it detects the
+               panel changed under it (content diff fallback) it sets owner
+               "paused" and switches the button to "RESUME SPAWN FEED" (hidden
+               color) instead of dying. Clicking RESUME SPAWN FEED re-takes the
+               feed in ONE click without stopping the watcher (Claude review:
+               seeds _baSpawnFeedLast = detailText.Text so the next tick writes
+               the feed but still pauses if another tool writes first);
+               clicking STOP while feed owns the panel stops as before. DUMP SPAWNS sets owner
+               "dumpspawns" so its static output is respected (feed pauses,
+               button RESUME). Deep Analyze start resets _baDetailOwner=nil so
+               progress/report output is never trampled. Read-only, zero
+               auto-action. No new top-level locals (global _baDetailOwner
+               only).
     v20.43.58: (OpenCode-lane) SPAWN WATCH usability fixes (user report):
                (1) COPY ALL LOG now appends a separate
                "--- SPAWN WATCH LOG (n entries; watcher ACTIVE/stopped) ---"
@@ -1173,7 +1191,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.43.58"
+local ANALYZER_VERSION = "v20.43.59"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -7402,6 +7420,7 @@ _baSpawnBtnWatchOn = false
 _baSpawnBtnGen = 0
 _baSpawnDumpBtn = nil
 _baSpawnFeedLast = nil
+_baDetailOwner = nil
 -- v20.43.52 (DeepSeek review): shared quest-keyword token list, also used by
 -- the H2 origin-override check in scanInvisibleItems.
 _baQuestKeywordTokens = {
@@ -26929,6 +26948,9 @@ local function buildGui()
         -- v20.43.34: fresh phase-timing state per Deep Analyze; also captures
         -- _baDeepAnalyzeStart = os.clock() for the TOTAL wall-clock measurement
         pcall(_baResetPhaseTimings)
+        -- v20.43.59: Deep Analyze re-run takes over the detail panel; live
+        -- spawn feed pauses (ownership reset) instead of fighting progress output.
+        _baDetailOwner = nil
         -- v20.43.37: fresh HCP script inventory per Deep Analyze
         if HiddenContentPredictor then HiddenContentPredictor._hcpScriptCache = nil end
         -- v20.23: clear previous-place telemetry/scripts on teleport
@@ -30582,14 +30604,24 @@ local function buildGui()
     -- ========================================================================
     reconBtn.MouseButton1Click:Connect(function()
         pcall(function() switchTab(tabOverview) end)
-        -- v20.43.55: built like NET CORRELATOR / WATCH STATE:
-        -- toggle button + paired DUMP SPAWNS button. Read-only listener,
-        -- zero auto-action (you move/click manually).
-        if _baSpawnBtnWatchOn then
+        -- v20.43.59: ownership model (DeepSeek/Claude): live feed pauses when
+        -- another tool writes the panel; one click on SPAWN WATCH
+        -- (label RESUME SPAWN FEED) re-takes the feed. Read-only, no auto-action.
+        if _baSpawnBtnWatchOn and _baDetailOwner ~= "spawnwatch" then
+            -- resume live feed without stopping the watcher (1 click)
+            _baDetailOwner = "spawnwatch"
+            -- v20.43.59 (Claude review): seed with the CURRENT panel text so
+            -- the next tick writes the feed, but still pauses if another tool
+            -- writes something new before that tick (closes the .58 window).
+            _baSpawnFeedLast = detailText.Text
+            reconBtn.Text = "STOP SPAWN WATCH"
+            reconBtn.BackgroundColor3 = C.bad
+        elseif _baSpawnBtnWatchOn then
             _baSpawnBtnWatchOn = false
             _baSpawnBtnGen = _baSpawnBtnGen + 1
             _G.BA_SPAWN_WATCH = false
             _baSpawnFeedLast = nil
+            _baDetailOwner = nil
             reconBtn.Text = "SPAWN WATCH"
             reconBtn.BackgroundColor3 = C.hidden
             local stopMiss = _baSpawnWatchMissCount or 0
@@ -30601,6 +30633,7 @@ local function buildGui()
             _baSpawnBtnWatchOn = true
             _baSpawnBtnGen = _baSpawnBtnGen + 1
             local loopGen = _baSpawnBtnGen
+            _baDetailOwner = "spawnwatch"
             _G.BA_SPAWN_WATCH = true
             local rwOn = false
             pcall(function()
@@ -30618,53 +30651,64 @@ local function buildGui()
                 "records keyword-matched BasePart/Model spawns with path, class, @(x,y,z), distance from HRP.\n" ..
                 "default keywords: secret/key/clue/code/chest/orb/token/coin/... (set _G.BA_SPAWN_WATCH_ALL=true for ALL spawns).\n\n" ..
                 "zero auto-action - go play; you move and click manually.\n\n" ..
-                "hit 'DUMP SPAWNS' any time to view without stopping. hit this button again to stop.")
+                "live feed runs 1.5s from now; clicking another tool pauses the feed (click RESUME SPAWN FEED to come back). DUMP SPAWNS = static dump.")
             _baSpawnFeedLast = detailText.Text
-            -- v20.43.56: live 0.75s panel stream restored (hybrid: button
-            -- chrome matches NET CORR/WATCH STATE, plus live spawn feed).
             task.spawn(function()
                 task.wait(1.5)
                 while _baSpawnBtnWatchOn and _baSpawnBtnGen == loopGen do
-                    local lines = {
-                        "SPAWN WATCH ACTIVE (read-only live feed - latest 20)",
-                        "hit DUMP SPAWNS for the full log; hit STOP SPAWN WATCH to stop",
-                        "",
-                    }
-                    local ln = #_baSpawnWatchLog
-                    if ln == 0 then
-                        table.insert(lines, "(no spawns yet - wait for something to appear)")
-                    else
-                        local firstI = math.max(1, ln - 19)
-                        for i = firstI, ln do
-                            local r = _baSpawnWatchLog[i]
-                            local posStr = r.pos and string.format("@(%.0f,%.0f,%.0f)", r.pos.X, r.pos.Y, r.pos.Z) or "@?"
-                            local distStr = r.dist and string.format(" dist=%.0f", r.dist) or ""
-                            table.insert(lines, string.format("[%s] %s %s%s (%s)",
-                                tostring(r.t or "?"), tostring(r.where or "?"):sub(1, 80),
-                                posStr, distStr, tostring(r.class or "?")))
+                    if _baDetailOwner == "spawnwatch" then
+                        if _baSpawnFeedLast ~= nil and detailText.Text ~= _baSpawnFeedLast then
+                            _baDetailOwner = "paused"
+                            pcall(function()
+                                if _baSpawnBtnWatchOn then
+                                    reconBtn.Text = "RESUME SPAWN FEED"
+                                    reconBtn.BackgroundColor3 = C.hidden
+                                end
+                            end)
+                        else
+                            local lines = {
+                                "SPAWN WATCH ACTIVE (read-only live feed - latest 20)",
+                                "hit DUMP SPAWNS for the full log; hit STOP SPAWN WATCH to stop",
+                                "",
+                            }
+                            local ln = #_baSpawnWatchLog
+                            if ln == 0 then
+                                table.insert(lines, "(no spawns yet - wait for something to appear)")
+                            else
+                                local firstI = math.max(1, ln - 19)
+                                for i = firstI, ln do
+                                    local r = _baSpawnWatchLog[i]
+                                    local posStr = r.pos and string.format("@(%.0f,%.0f,%.0f)", r.pos.X, r.pos.Y, r.pos.Z) or "@?"
+                                    local distStr = r.dist and string.format(" dist=%.0f", r.dist) or ""
+                                    table.insert(lines, string.format("[%s] %s %s%s (%s)",
+                                        tostring(r.t or "?"), tostring(r.where or "?"):sub(1, 80),
+                                        posStr, distStr, tostring(r.class or "?")))
+                                end
+                            end
+                            if (_baSpawnWatchMissCount or 0) > 0 then
+                                table.insert(lines, string.format(
+                                    "filtered by keyword list: %d (set _G.BA_SPAWN_WATCH_ALL=true to log ALL)",
+                                    _baSpawnWatchMissCount or 0))
+                            end
+                            if not _baSpawnBtnWatchOn or _baSpawnBtnGen ~= loopGen then break end
+                            local feedText = table.concat(lines, "\n")
+                            detailText.Text = feedText
+                            _baSpawnFeedLast = feedText
+                            pcall(function() detail.CanvasPosition = Vector2.new(0, math.huge) end)
                         end
+                    elseif _baSpawnBtnWatchOn and reconBtn.Text ~= "RESUME SPAWN FEED" then
+                        pcall(function()
+                            if _baSpawnBtnWatchOn then
+                                reconBtn.Text = "RESUME SPAWN FEED"
+                                reconBtn.BackgroundColor3 = C.hidden
+                            end
+                        end)
                     end
-                    if (_baSpawnWatchMissCount or 0) > 0 then
-                        table.insert(lines, string.format(
-                            "filtered by keyword list: %d (set _G.BA_SPAWN_WATCH_ALL=true to log ALL)",
-                            _baSpawnWatchMissCount or 0))
-                    end
-                    if not _baSpawnBtnWatchOn or _baSpawnBtnGen ~= loopGen then break end
-                    -- v20.43.58: stop overwriting the detail panel if the user
-                    -- opened another tool (panel content changed under us).
-                    if _baSpawnFeedLast ~= nil and detailText.Text ~= _baSpawnFeedLast then
-                        _baSpawnFeedLast = nil
-                        break
-                    end
-                    local feedText = table.concat(lines, "\n")
-                    detailText.Text = feedText
-                    _baSpawnFeedLast = feedText
-                    pcall(function() detail.CanvasPosition = Vector2.new(0, math.huge) end)
                     task.wait(0.75)
                 end
-            end)        end
+            end)
+        end
     end)
-
     -- v20.43.55: DUMP SPAWNS - view spawn log without stopping/clearing
     -- (mirrors DUMP NET / DUMP STATE).
     _baSpawnDumpBtn.MouseButton1Click:Connect(function()
@@ -30686,8 +30730,18 @@ local function buildGui()
                     table.insert(out0, string.format("   skipped: %s x%d", tostring(mk):sub(1, 70), mc))
                 end
                 detailText.Text = table.concat(out0, "\n")
+                _baDetailOwner = "dumpspawns"
+                if _baSpawnBtnWatchOn then
+                    reconBtn.Text = "RESUME SPAWN FEED"
+                    reconBtn.BackgroundColor3 = C.hidden
+                end
             else
                 detailText.Text = "no spawns captured yet. hit 'SPAWN WATCH' first, then play."
+                _baDetailOwner = "dumpspawns"
+                if _baSpawnBtnWatchOn then
+                    reconBtn.Text = "RESUME SPAWN FEED"
+                    reconBtn.BackgroundColor3 = C.hidden
+                end
             end
             return
         end
@@ -30718,6 +30772,13 @@ local function buildGui()
             end
         end
         detailText.Text = table.concat(out, "\n")
+        -- v20.43.59: DUMP SPAWNS is a static view - claim ownership so the live
+        -- feed respects it (loop pauses until you press RESUME SPAWN FEED).
+        _baDetailOwner = "dumpspawns"
+        if _baSpawnBtnWatchOn then
+            reconBtn.Text = "RESUME SPAWN FEED"
+            reconBtn.BackgroundColor3 = C.hidden
+        end
         pcall(function() detail.CanvasPosition = Vector2.new(0, 0) end)
     end)    -- ========================================================================
     -- v20.15.2 · SCRIPT SEARCH — find a literal across collected scripts

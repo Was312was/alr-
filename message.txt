@@ -353,6 +353,54 @@
                lastFullReport (Deep Analyze report) because net/state buffers are
                separate and only rendered by DUMP NET / DUMP STATE. Also keeps
                existing liveLog section when no lastFullReport. No other changes.
+    v20.43.62: (OpenCode-lane) H5 remote alias resolution (read-only source
+               text only; no remote firing, no new top-level locals). Reworked
+               hcpBuildRemoteInventoryLines + hcpRemoteNameFromExpr/norm/canon:
+               - chained calls seen: find ':FireServer(' / ':InvokeServer(' /
+                 ':Fire(' / ':Invoke(' and listener '.OnClientEvent' /
+                 '.Event' / '.OnClientInvoke' / '.OnInvoke' first, then walk
+                 BACKWARD over balanced ()/[] and dotted chains to recover the
+                 whole receiver expression (cap 300 chars).
+               - last chain segment wins: RS:WaitForChild("Remotes"):
+                 WaitForChild("Claim"), ...WaitForChild("Remotes").Claim and
+                 Remotes:WaitForChild("Christmas").ChristmasClaim.
+               - literal table keys (_network_remotes["X"]:FireServer()) still
+                 resolve; dynamic keys (remotes[name]) stay unresolved.
+               - all remotes found under ReplicatedStorage feed name/path
+                 lookup (old 400 break removed for lookup; display pool still
+                 capped at 400/20 shown).
+               - GUID-prefixed duplicate trees grouped only when canonical
+                 path AND class match; shown "[xN copies]". Canonical path
+                 cleans PARENT segments only (whole hyphenated UUID, whole 24+
+                 hex segment, or GUID<digit> token) and keeps the last segment
+                 verbatim (Remotes.{GUID-1} and Remotes.{GUID-2} stay separate;
+                 GuideClaim/GuidedTour/Guide_Start are untouched); names across
+                 different paths never merged (Shop.Claim != Quest.Claim).
+               - name matching >1 distinct path is reported as
+                 "ambiguous (N): ... not linked" on each candidate, not linked.
+               - alias resolution is chronological + scope-aware: each
+                 assignment is timestamped, a call takes the latest assignment
+                 BEFORE the call climbing inner->outer block scopes; any
+                 non-remote assignment (or bare `local x` declaration) clears
+                 the alias at that position. Reused v1/v2 in separate functions
+                 no longer cross-link.
+               - perf: suffixIndex + folderPrefixes built once (O(1) path and
+                 folder lookups); no per-assignment scan of all remotes.
+               - quoted-name mentions: unpaired quote / newline-between-quotes
+                 moves on one char (apostrophe in a comment no longer skips the
+                 real string); names under 6 chars deliberately get no mention
+                 line and are never force-linked. Display footer says
+                 "showing X of Y remotes".
+               - weaker wrapper mentions: exact remote name (6+ chars) as a
+                 quoted string in a script -> "name mentioned in <script>
+                 line N (not a confirmed call)" (max 3 per remote, skipped if
+                 that script already linked the remote; never counted as a
+                 fire/listen).
+               Note: v20.43.61's LITE-skip fix is separate; pumpAt coalesce
+               moves to v20.43.63 (fresh patch, FULL-mode PHASE TIMINGS still
+               needed first).
+               Cycle-3 baseline: v20.43.62 (this commit; H5 is a Reach-axis
+               ship and the first post-cycle-2 baseline point).
     v20.43.61: (OpenCode-lane) LITE-skip definitional fix in the four script
                scan passes (scanScripts, scanSemantic, scanBadgeGraph,
                extractTriggers). In LITE, safeSource() returns nil, so all
@@ -362,7 +410,7 @@
                per script. Each function now returns its empty result table
                immediately when LITE_MODE is set, before the loop. FULL mode
                is completely untouched (still one yield per script there -
-               that coalescing change is v20.43.62, waiting on FULL-mode
+               that coalescing change is v20.43.63, waiting on FULL-mode
                PHASE TIMINGS). No behavior change to any result. No new
                top-level locals.
     v20.43.60: (OpenCode-lane) HIDDEN ASSET IDS report section (user idea;
@@ -1229,7 +1277,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.43.61"
+local ANALYZER_VERSION = "v20.43.62"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -15376,9 +15424,117 @@ do
     -- Enumerates ReplicatedStorage remote/bindable objects and maps client
     -- scripts that fire/invoke/listen to them via literal/alias resolution,
     -- extracting first literal args. No remote is ever fired.
+    -- v20.43.62 (H5): remote alias resolution helpers (read-only, source text only).
+    -- Canonical remote path: drop GUID segments and strip embedded GUID tokens
+    -- (e.g. ReplicatedStorage.{GUID}.Remotes.Claim, _GUID123_Remotes.Claim and
+    -- ReplicatedStorage.Remotes.Claim all become ReplicatedStorage.Remotes.Claim).
+    -- The compare key is the trailing path after the GUID part + class, never
+    -- the last name alone (Shop.Claim and Quest.Claim stay distinct).
+    local function hcpCanonRemotePath(path)
+        local segs = {}
+        for seg in tostring(path or ""):gmatch("[^%.]+") do segs[#segs + 1] = seg end
+        local outSegs = {}
+        for i, seg in ipairs(segs) do
+            if i == #segs then
+                -- NEVER alter the last segment (the remote's own name):
+                -- Remotes.{GUID-1} and Remotes.{GUID-2} are different remotes.
+                outSegs[#outSegs + 1] = seg
+            else
+                local clean = seg:gsub("[{}]", "")
+                local isWholeGuid = clean:match("^%x+%-%x+%-%x+%-%x+%-%x+$") ~= nil
+                    or (#clean >= 24 and clean:match("^%x+$") ~= nil)
+                if not isWholeGuid then
+                    local normSeg = clean
+                    local hadGuid = false
+                    local s2, n2 = normSeg:gsub("%x+%-%x+%-%x+%-%x+%-%x+", "")
+                    if n2 > 0 then hadGuid = true; normSeg = s2 end
+                    -- GUID token requires a digit IMMEDIATELY after 'guid'
+                    -- (guid%d), so GuideClaim / GuidedTour / Guide_Start survive.
+                    local s3, n3 = normSeg:gsub("[Gg][Uu][Ii][Dd]%d[%x]*_?", "")
+                    if n3 > 0 then hadGuid = true; normSeg = s3 end
+                    -- NOTE: no generic hex-substring stripping (24+ hex only
+                    -- applies to a whole segment, handled by isWholeGuid above).
+                    if hadGuid then
+                        normSeg = normSeg:gsub("^[_-]+", ""):gsub("[_-]+$", "")
+                    end
+                    if normSeg ~= "" then outSegs[#outSegs + 1] = normSeg end
+                end
+            end
+        end
+        if #outSegs == 0 then return tostring(path or "") end
+        return table.concat(outSegs, ".")
+    end
+
+    -- Normalize a receiver expression to a relative ReplicatedStorage path:
+    -- handles .Prop, ["Prop"], :WaitForChild("Prop") / :FindFirstChild("Prop")
+    -- (with optional extra args), game:GetService("ReplicatedStorage"), and
+    -- per-script alias prefixes. Returns (path, unknown) where unknown=true
+    -- when any segment came from a dynamic (non-literal) argument - callers
+    -- must NOT use such a path to guess a remote (e.g. remotes[name]).
+    local function hcpRemoteNorm(expr, aliasPath)
+        local e = tostring(expr or "")
+        if e:match('^%s*["\']') or e:match('^%s*%{') then return "", false end
+        local unknown = false
+        e = e:gsub('[%a_][%w_]*%s*:%s*[Gg]et[Ss]ervice%s*%(%s*["\']ReplicatedStorage["\']%s*%)', "ReplicatedStorage")
+        e = e:gsub(':%s*[Ww]aitForChild%s*%(%s*["\']([^"\']+)["\'][^%)]*%)', ".%1")
+        e = e:gsub(':%s*[Ff]indFirstChild%s*%(%s*["\']([^"\']+)["\'][^%)]*%)', ".%1")
+        e = e:gsub(':%s*[Ww]aitForChild%s*%(%s*[^%)]*%)', function()
+            unknown = true
+            return ".[?]"
+        end)
+        e = e:gsub(':%s*[Ff]indFirstChild%s*%(%s*[^%)]*%)', function()
+            unknown = true
+            return ".[?]"
+        end)
+        e = e:gsub('%[%s*["\']([^"\']+)["\']%s*%]', ".%1")
+        e = e:gsub('%[%s*[^%]]*%]', function()
+            unknown = true
+            return ".[?]"
+        end)
+        local segs = {}
+        for seg in e:gmatch("[%a_][%w_]*") do segs[#segs + 1] = seg end
+        local start = 1
+        while start <= #segs do
+            local s = segs[start]
+            if s == "game" or s == "workspace" or s == "ReplicatedStorage" then
+                start = start + 1
+            else
+                break
+            end
+        end
+        local rel = {}
+        local ap = nil
+        if start <= #segs and aliasPath then
+            if type(aliasPath) == "function" then ap = aliasPath(segs[start])
+            else ap = aliasPath[segs[start]] end
+        end
+        if ap ~= nil then
+            if ap ~= "" then rel[#rel + 1] = ap end
+            start = start + 1
+        end
+        for i = start, #segs do
+            if segs[i] ~= "WaitForChild" and segs[i] ~= "FindFirstChild" and segs[i] ~= "GetService" then
+                rel[#rel + 1] = segs[i]
+            end
+        end
+        return table.concat(rel, "."), unknown
+    end
+
     local function hcpRemoteNameFromExpr(expr)
         expr = hcpTrim(expr)
         if expr == "" then return nil end
+        -- v20.43.62 (H5, Claude review): trailing lookup/property/index FIRST
+        -- so chains resolve to the LAST segment:
+        --   RS:WaitForChild("Remotes"):WaitForChild("Claim") -> Claim
+        --   RS:WaitForChild("Remotes").Claim -> Claim
+        --   Remotes:WaitForChild("Christmas").ChristmasClaim -> ChristmasClaim
+        -- A dynamic trailing index (remotes[name]) stays unresolved.
+        if expr:match("%[%s*[%a_][%w_]*%s*%]%s*$") then return nil end
+        local tail = expr:match('[:%.]%s*[Ww]aitForChild%s*%(%s*["\']([^"\']+)["\'][^%)]*%)%s*$')
+            or expr:match('[:%.]%s*[Ff]indFirstChild%s*%(%s*["\']([^"\']+)["\'][^%)]*%)%s*$')
+            or expr:match('%[%s*["\']([^"\']+)["\']%s*%]%s*$')
+            or expr:match('%.([%a_][%w_]*)%s*$')
+        if tail then return tail end
         local lit = expr:match('[:%.]?%s*[Ff]indFirstChild%s*%(%s*["\']([^"\']+)["\']')
             or expr:match('[:%.]?%s*[Ww]aitForChild%s*%(%s*["\']([^"\']+)["\']')
             or expr:match('%[%s*["\']([^"\']+)["\']%s*%]$')
@@ -15395,19 +15551,73 @@ do
             RemoteEvent = true, RemoteFunction = true, UnreliableRemoteEvent = true,
             BindableEvent = true, BindableFunction = true,
         }
-        local remotes, byName = {}, {}
+        -- v20.43.62 (H5, Claude review): the walk collects EVERY remote under
+        -- ReplicatedStorage for name/path lookup (the old break at 400 also
+        -- cut off lookup); the display list is still capped later. GUID-prefixed
+        -- duplicate trees (same canonical path after dropping {GUID} segments
+        -- AND same class) collapse into one record with copies N. Never grouped
+        -- by last name alone (Shop.Claim and Quest.Claim stay separate).
+        local allRemotes = {}
         for _, d in ipairs(hcpSafeDescendants(RS, 12000, 1.0)) do
             local cls = d.ClassName
             if CLASS_SET[cls] then
-                local rec = {
+                allRemotes[#allRemotes + 1] = {
                     inst = d, name = d.Name, path = d:GetFullName(), class = cls,
-                    fires = {}, listens = {}, _ord = #remotes + 1,
+                    fires = {}, listens = {}, mentions = {}, ambigNotes = {},
+                    _ord = #allRemotes + 1,
                     winterWord = _winterEventHit(tostring(d.Name) .. " " .. tostring(d:GetFullName())),
                 }
+            end
+        end
+        local byCanonKey, remotes, dupeTrees = {}, {}, 0
+        for _, rec in ipairs(allRemotes) do
+            local canon = hcpCanonRemotePath(rec.path)
+            rec.canon = canon
+            local ckey = canon .. "|" .. tostring(rec.class)
+            local first = byCanonKey[ckey]
+            if first then
+                first.copies = (first.copies or 1) + 1
+                first.dupePaths = first.dupePaths or {}
+                if #first.dupePaths < 3 then first.dupePaths[#first.dupePaths + 1] = rec.path end
+                dupeTrees = dupeTrees + 1
+            else
+                rec.copies = 1
+                byCanonKey[ckey] = rec
                 remotes[#remotes + 1] = rec
-                byName[rec.name] = byName[rec.name] or {}
-                byName[rec.name][#byName[rec.name] + 1] = rec
-                if #remotes >= 400 then break end
+            end
+        end
+        local byName, remoteByRelPath = {}, {}
+        for _, rec in ipairs(remotes) do
+            byName[rec.name] = byName[rec.name] or {}
+            byName[rec.name][#byName[rec.name] + 1] = rec
+            local rel = tostring(rec.canon or ""):gsub("^ReplicatedStorage%.", "")
+            rec.relPath = rel
+            remoteByRelPath[rel] = remoteByRelPath[rel] or {}
+            remoteByRelPath[rel][#remoteByRelPath[rel] + 1] = rec
+        end
+        -- v20.43.62 (H5, Claude review): prebuilt O(1) lookup tables instead of
+        -- scanning all remotes per assignment line.
+        -- suffixIndex[canonical suffix] = rec when unique, false when ambiguous.
+        -- folderPrefixes[folder path] = true for every remote parent folder.
+        local suffixIndex, folderPrefixes = {}, {}
+        for _, rec in ipairs(remotes) do
+            local rel = rec.relPath or ""
+            if rel ~= "" then
+                local sp = 1
+                while true do
+                    local suffix = rel:sub(sp)
+                    local cur = suffixIndex[suffix]
+                    if cur == nil then suffixIndex[suffix] = rec
+                    elseif cur ~= false and cur ~= rec then suffixIndex[suffix] = false end
+                    local dot = rel:find(".", sp, true)
+                    if not dot then break end
+                    sp = dot + 1
+                end
+                local dp = rel:find(".", 1, true)
+                while dp do
+                    folderPrefixes[rel:sub(1, dp - 1)] = true
+                    dp = rel:find(".", dp + 1, true)
+                end
             end
         end
         local METHOD_CLASSES = {
@@ -15417,25 +15627,276 @@ do
             Invoke = { BindableFunction = true },
         }
         local LISTENER_PATTERNS = {
-            { pat = "([%a_][%w_%.%[%]\"']*)%.OnClientEvent%s*:%s*Connect%s*(%()",
+            { pat = "%.OnClientEvent%s*:%s*Connect%s*%(",
               classes = { RemoteEvent = true, UnreliableRemoteEvent = true },
-              method = "OnClientEvent:Connect" },
-            { pat = "([%a_][%w_%.%[%]\"']*)%.Event%s*:%s*Connect%s*(%()",
-              classes = { BindableEvent = true }, method = "Event:Connect" },
-            { pat = "([%a_][%w_%.%[%]\"']*)%.OnClientInvoke%s*=",
-              classes = { RemoteFunction = true }, method = "OnClientInvoke" },
-            { pat = "([%a_][%w_%.%[%]\"']*)%.OnInvoke%s*=",
-              classes = { BindableFunction = true }, method = "OnInvoke" },
+              method = "OnClientEvent:Connect", kind = "call" },
+            { pat = "%.Event%s*:%s*Connect%s*%(",
+              classes = { BindableEvent = true }, method = "Event:Connect", kind = "call" },
+            { pat = "%.OnClientInvoke%s*=",
+              classes = { RemoteFunction = true }, method = "OnClientInvoke", kind = "assign" },
+            { pat = "%.OnInvoke%s*=",
+              classes = { BindableFunction = true }, method = "OnInvoke", kind = "assign" },
         }
 
+        local function lookupRemotePath(relPath, classes)
+            if not relPath or relPath == "" then return nil end
+            relPath = hcpCanonRemotePath(relPath):gsub("^ReplicatedStorage%.", "")
+            if relPath == "" then return nil end
+            local directList = remoteByRelPath[relPath]
+            if directList then
+                for _, r in ipairs(directList) do
+                    if not classes or classes[r.class] then return r end
+                end
+            end
+            local hit = suffixIndex[relPath]
+            if hit and hit ~= false and (not classes or classes[hit.class]) then return hit end
+            return nil
+        end
+
+        -- True when relPrefix is the folder path of at least one remote, so a
+        -- local alias like `local remotes = _network_remotes` (a Folder under
+        -- ReplicatedStorage holding the RemoteEvents) can be followed.
+        local function isRemoteFolderPrefix(relPrefix)
+            if not relPrefix or relPrefix == "" then return false end
+            relPrefix = tostring(relPrefix):gsub("^ReplicatedStorage%.", "")
+            return folderPrefixes[relPrefix] == true
+        end
+
+        -- Returns rec on a unique match, or (nil, hits) when the name matches
+        -- several different paths (caller records the ambiguity, never links).
         local function resolveByName(name, classes)
             if not name then return nil end
             local list = byName[name]
             if not list then return nil end
+            local hits, seen = {}, {}
             for _, r in ipairs(list) do
-                if not classes or classes[r.class] then return r end
+                if (not classes or classes[r.class]) and not seen[r] then
+                    seen[r] = true
+                    hits[#hits + 1] = r
+                end
             end
+            if #hits == 1 then return hits[1] end
+            if #hits > 1 then return nil, hits end
             return nil
+        end
+
+        -- v20.43.62 (H5, Claude review): chained calls like
+        --   ReplicatedStorage:WaitForChild("FinishGame"):FireServer()
+        --   X:FindFirstChild("SpawnSelectionSelect"):FireServer(a1)
+        -- have ')' before ':FireServer', so the old forward name regex never
+        -- saw them. Walk BACKWARD from the ':' (or from the '.' before
+        -- .OnClientEvent/.Event/.OnClientInvoke/.OnInvoke) over balanced ()
+        -- and [] and dotted/chained segments, capped at 300 chars. Source
+        -- text only - no calls, no firing.
+        local EXPR_WALK_CAP = 300
+        local function extractReceiverBefore(srcText, sepPos)
+            local i = sepPos - 1
+            local floorPos = math.max(1, sepPos - 1 - EXPR_WALK_CAP)
+            local boundaryHit = false
+            local function isIdentAt(k)
+                local c = srcText:sub(k, k)
+                return c:match("[%w_]") ~= nil
+            end
+            local function skipWsBack(k)
+                while k >= floorPos do
+                    local c = srcText:sub(k, k)
+                    if c ~= " " and c ~= "\t" then break end
+                    k = k - 1
+                end
+                return k
+            end
+            i = skipWsBack(i)
+            while i >= floorPos do
+                local ch = srcText:sub(i, i)
+                if ch == ")" or ch == "]" then
+                    local opener = (ch == ")" and "(") or "["
+                    local closer = ch
+                    local depth = 1
+                    local j = i - 1
+                    while j >= floorPos and depth > 0 do
+                        local cj = srcText:sub(j, j)
+                        if cj == '"' or cj == "'" then
+                            local q = cj
+                            j = j - 1
+                            while j >= floorPos do
+                                local ck = srcText:sub(j, j)
+                                if ck == q and srcText:sub(j - 1, j - 1) ~= "\\" then break end
+                                j = j - 1
+                            end
+                            if j < floorPos then boundaryHit = true; break end
+                        elseif cj == closer then
+                            depth = depth + 1
+                        elseif cj == opener then
+                            depth = depth - 1
+                            if depth == 0 then break end
+                        end
+                        j = j - 1
+                    end
+                    if boundaryHit or depth > 0 or j < floorPos then boundaryHit = true; break end
+                    i = skipWsBack(j - 1)
+                    if i < floorPos then
+                        if floorPos > 1 then boundaryHit = true end
+                        break
+                    end
+                    if isIdentAt(i) then
+                        while i >= floorPos and isIdentAt(i) do i = i - 1 end
+                        if i < floorPos then
+                            if floorPos > 1 then boundaryHit = true end
+                            break
+                        end
+                        -- allow spaces around the chain separator (foo : Bar())
+                        local wsI = i
+                        while wsI >= floorPos do
+                            local wc = srcText:sub(wsI, wsI)
+                            if wc ~= " " and wc ~= "\t" then break end
+                            wsI = wsI - 1
+                        end
+                        local sepCh = (wsI >= 1) and srcText:sub(wsI, wsI) or ""
+                        if sepCh == ":" or sepCh == "." then
+                            i = skipWsBack(wsI - 1)
+                            if i < floorPos then
+                                if floorPos > 1 then boundaryHit = true end
+                                break
+                            end
+                        else
+                            break
+                        end
+                    else
+                        break
+                    end
+                elseif isIdentAt(i) then
+                    while i >= floorPos and isIdentAt(i) do i = i - 1 end
+                    if i < floorPos then
+                        if floorPos > 1 then boundaryHit = true end
+                        break
+                    end
+                    local wsI = i
+                    while wsI >= floorPos do
+                        local wc = srcText:sub(wsI, wsI)
+                        if wc ~= " " and wc ~= "\t" then break end
+                        wsI = wsI - 1
+                    end
+                    local sepCh = (wsI >= 1) and srcText:sub(wsI, wsI) or ""
+                    if sepCh == ":" or sepCh == "." then
+                        i = skipWsBack(wsI - 1)
+                        if i < floorPos then
+                            if floorPos > 1 then boundaryHit = true end
+                            break
+                        end
+                    else
+                        break
+                    end
+                else
+                    break
+                end
+            end
+            if boundaryHit then return nil end
+            local startPos = i + 1
+            while startPos <= sepPos - 1 do
+                local c = srcText:sub(startPos, startPos)
+                if c ~= " " and c ~= "\t" then break end
+                startPos = startPos + 1
+            end
+            local expr = srcText:sub(startPos, sepPos - 1)
+            if expr == "" or #expr > EXPR_WALK_CAP then return nil end
+            return expr, startPos
+        end
+
+        -- v20.43.62 (H5, Claude/DeepSeek review): lightweight lexical scope
+        -- tracker. Walks source text (skipping strings and comments) and gives
+        -- every event the id of its innermost block; returns parent map so an
+        -- alias lookup climbs inner -> outer scopes (module-level locals stay
+        -- visible inside functions; reused v1/v2 in separate functions stay
+        -- separate). Source text only.
+        local function assignEventScopes(srcText, events)
+            local scopeParent = {}
+            local stack = {}
+            local nextId = 0
+            local pendingDo = 0
+            local function cur()
+                return stack[#stack] or 0
+            end
+            local function push()
+                local parent = cur()
+                nextId = nextId + 1
+                scopeParent[nextId] = parent
+                stack[#stack + 1] = nextId
+            end
+            local function pop()
+                if #stack > 0 then stack[#stack] = nil end
+            end
+            local eidx = 1
+            local function setUpto(limit)
+                while eidx <= #events and events[eidx].pos <= limit do
+                    events[eidx].scope = cur()
+                    eidx = eidx + 1
+                end
+            end
+            local n = #srcText
+            local i = 1
+            while i <= n and eidx <= #events do
+                if events[eidx].pos < i then setUpto(i - 1) end
+                local c = srcText:sub(i, i)
+                if c == " " or c == "\t" or c == "\r" or c == "\n" then
+                    i = i + 1
+                elseif c == "-" and srcText:sub(i + 1, i + 1) == "-" then
+                    local j = i + 2
+                    local eq = srcText:match("^%[(=*)%[", j)
+                    if eq then
+                        local close = "]" .. eq .. "]"
+                        local k = srcText:find(close, j + #eq + 2, true)
+                        i = k and (k + #close) or (n + 1)
+                    else
+                        local k = srcText:find("\n", j, true)
+                        i = k or (n + 1)
+                    end
+                    setUpto(i - 1)
+                elseif c == '"' or c == "'" then
+                    local q = c
+                    local j = i + 1
+                    while j <= n do
+                        local cj = srcText:sub(j, j)
+                        if cj == "\\" then j = j + 2
+                        elseif cj == q then j = j + 1; break
+                        elseif cj == "\n" then break
+                        else j = j + 1 end
+                    end
+                    setUpto(j - 1)
+                    i = j
+                elseif c == "[" then
+                    local eq = srcText:match("^%[(=*)%[", i)
+                    if eq then
+                        local close = "]" .. eq .. "]"
+                        local k = srcText:find(close, i + #eq + 2, true)
+                        i = k and (k + #close) or (n + 1)
+                        setUpto(i - 1)
+                    else
+                        i = i + 1
+                    end
+                elseif c:match("[%a_]") then
+                    local j = i + 1
+                    while j <= n and srcText:sub(j, j):match("[%w_]") do j = j + 1 end
+                    local word = srcText:sub(i, j - 1)
+                    setUpto(i)
+                    if word == "function" or word == "if" then
+                        push()
+                    elseif word == "for" or word == "while" then
+                        push()
+                        pendingDo = pendingDo + 1
+                    elseif word == "do" then
+                        if pendingDo > 0 then pendingDo = pendingDo - 1 else push() end
+                    elseif word == "repeat" then
+                        push()
+                    elseif word == "end" or word == "until" then
+                        pop()
+                    end
+                    i = j
+                else
+                    i = i + 1
+                end
+            end
+            setUpto(n + 1)
+            return scopeParent
         end
 
         local scripts = hcpCollectClientScripts()
@@ -15460,30 +15921,155 @@ do
             if not okName or type(fullName) ~= "string" then fullName = tostring(inst.Name) end
             local src = hcpDefaultGetSource(inst, dummyStats)
             if type(src) == "string" and #src > 0 then
-                -- per-script alias map: local r = Remotes.X / FindFirstChild("X")
-                local alias = {}
-                for line in src:gmatch("[^\r\n]+") do
+                -- v20.43.62 (H5, Claude/DeepSeek review): chronological events.
+                -- Assignments are timestamped; calls resolve aliases by climbing
+                -- the scope chain (innermost first) and taking the latest
+                -- assignment BEFORE the call. Any assignment to a non-remote
+                -- clears that variable's alias at its position. Decompiled
+                -- scripts reuse v1/v2 names in every function - separate scopes.
+                local events = {}
+                local lineStart = 1
+                local srcLen = #src
+                while lineStart <= srcLen do
+                    local nl = src:find("\n", lineStart, true)
+                    local lineEnd = nl and (nl - 1) or srcLen
+                    local line = src:sub(lineStart, lineEnd)
+                    if line:sub(-1) == "\r" then line = line:sub(1, -2) end
                     local var, rhs = line:match("^%s*local%s+([%a_][%w_]*)%s*=%s*(.-)%s*$")
+                    local isDeclOnly = false
                     if not var then
                         var, rhs = line:match("^%s*([%a_][%w_]*)%s*=%s*(.-)%s*$")
-                        if var and (line:find("==", 1, true) or line:find("~=", 1, true)) then
+                        if var and (line:find("==", 1, true) or line:find("~=", 1, true)
+                                    or line:find("<=", 1, true) or line:find(">=", 1, true)) then
                             var, rhs = nil, nil
                         end
                     end
-                    if var and rhs and rhs ~= "" then
-                        local n = hcpRemoteNameFromExpr(rhs)
-                        if n and byName[n] then alias[var] = n end
+                    if not var then
+                        local dvar = line:match("^%s*local%s+([%a_][%w_]*)%s*$")
+                        if dvar then
+                            var, rhs, isDeclOnly = dvar, "", true
+                        end
+                    end
+                    if var and rhs ~= nil then
+                        local vpos = lineStart + (line:find(var, 1, true) or 1) - 1
+                        events[#events + 1] = {
+                            pos = vpos, kind = "assign", var = var, rhs = rhs,
+                            declOnly = isDeclOnly,
+                        }
+                    end
+                    if not nl then break end
+                    lineStart = nl + 1
+                end
+                -- client -> server / bindable call sites: find ':Method(' first,
+                -- then walk BACKWARD for the whole receiver expression.
+                local methodPat = ":%s*([%a_][%w_]*)%s*%("
+                local init = 1
+                while true do
+                    local s, e, method = src:find(methodPat, init)
+                    if not s then break end
+                    init = e + 1
+                    local classes = METHOD_CLASSES[method]
+                    if classes then
+                        local obj, startPos = extractReceiverBefore(src, s)
+                        if obj then
+                            local close = hcpFindMatchingParen(src, e)
+                            local args = close and src:sub(e + 1, close - 1) or nil
+                            events[#events + 1] = {
+                                pos = s, startPos = startPos, kind = "fire",
+                                expr = obj, classes = classes,
+                                method = ":" .. method, args = args,
+                            }
+                        end
                     end
                 end
-                local function resolveTarget(expr, classes)
+                -- listeners / handlers
+                for _, lp in ipairs(LISTENER_PATTERNS) do
+                    local init2 = 1
+                    while true do
+                        local s, e = src:find(lp.pat, init2)
+                        if not s then break end
+                        init2 = e + 1
+                        if not (lp.kind == "assign" and src:sub(e + 1, e + 1) == "=") then
+                            local obj, startPos = extractReceiverBefore(src, s)
+                            if obj then
+                                events[#events + 1] = {
+                                    pos = s, startPos = startPos, kind = "listen",
+                                    expr = obj, classes = lp.classes,
+                                    method = lp.method, args = nil,
+                                }
+                            end
+                        end
+                    end
+                end
+                table.sort(events, function(a, b)
+                    if a.pos ~= b.pos then return a.pos < b.pos end
+                    if a.kind == b.kind then return false end
+                    return a.kind == "assign"
+                end)
+                local scopeParent = assignEventScopes(src, events)
+                -- scope-aware alias storage: aliasByScope[scope][var] = ordered events
+                local aliasByScope = {}
+                local function aliasEventFor(varName, scopeId, atPos)
+                    local sc = scopeId or 0
+                    local guard = 0
+                    while sc ~= nil and guard < 96 do
+                        guard = guard + 1
+                        local vars = aliasByScope[sc]
+                        if vars then
+                            local list = vars[varName]
+                            if list then
+                                for li = #list, 1, -1 do
+                                    local le = list[li]
+                                    if le.pos <= atPos then return le end
+                                end
+                            end
+                        end
+                        if sc == 0 then break end
+                        sc = scopeParent[sc] or 0
+                    end
+                    return nil
+                end
+                local function getPathAt(scopeId, atPos)
+                    return function(varName)
+                        local ev = aliasEventFor(varName, scopeId, atPos)
+                        if ev then return ev.path end
+                        return nil
+                    end
+                end
+                local function resolveExpr(expr, classes, atPos, scopeId)
                     local trimmed = hcpTrim(expr)
-                    if alias[trimmed] then
-                        local r = resolveByName(alias[trimmed], classes)
-                        if r then return r end
+                    if trimmed == "" then return nil end
+                    local function okClass(r)
+                        return r ~= nil and (not classes or classes[r.class] == true)
                     end
-                    return resolveByName(hcpRemoteNameFromExpr(trimmed), classes)
+                    local ev = aliasEventFor(trimmed, scopeId, atPos)
+                    if ev then
+                        if ev.rec then
+                            if okClass(ev.rec) then return ev.rec end
+                            return nil
+                        end
+                        if ev.path and ev.path ~= "" then
+                            local r = lookupRemotePath(ev.path, classes)
+                            if okClass(r) then return r end
+                        end
+                        return nil
+                    end
+                    -- order: alias scope lookup (above) -> path build (hcpRemoteNorm
+                    -- expanding folder/RS aliases) -> last-segment name fallback.
+                    local norm, unknown = hcpRemoteNorm(trimmed, getPathAt(scopeId, atPos))
+                    if norm and norm ~= "" and not unknown then
+                        local r = lookupRemotePath(norm, classes)
+                        if okClass(r) then return r end
+                    end
+                    local n = hcpRemoteNameFromExpr(trimmed)
+                    if n then
+                        local r, hits = resolveByName(n, classes)
+                        if r then return r end
+                        if hits then return nil, hits, n end
+                    end
+                    return nil
                 end
-                local seenUse = {}
+                local seenUse, scriptUsedRecs = {}, {}
                 local function addUsage(rec, kind, method, s, srcText, args)
                     local line = hcpLineOf(srcText, s)
                     local key = kind .. "|" .. tostring(rec.path) .. "|" .. tostring(fullName)
@@ -15504,36 +16090,109 @@ do
                         script = fullName, line = line, method = method,
                         firstLiteral = firstLiteral, preview = preview,
                     }
+                    scriptUsedRecs[rec] = true
                     linkCount = linkCount + 1
                     mappedPaths[fullName] = true
                 end
-                -- client -> server / bindable calls
-                local callPat = "([%a_][%w_%.%[%]\"']*)%s*:%s*([%a_][%w_]*)%s*(%()"
-                local init = 1
-                while true do
-                    local s, e, obj, method = src:find(callPat, init)
-                    if not s then break end
-                    init = e + 1
-                    local classes = METHOD_CLASSES[method]
-                    if classes then
-                        local rec = resolveTarget(obj, classes)
-                        if rec then
-                            local close = hcpFindMatchingParen(src, e)
-                            local args = close and src:sub(e + 1, close - 1) or nil
-                            addUsage(rec, "fires", ":" .. method, s, src, args)
+                local function noteAmbiguous(hits, name, s, srcText)
+                    local line = hcpLineOf(srcText, s)
+                    for _, ar in ipairs(hits or {}) do
+                        ar.ambigNotes = ar.ambigNotes or {}
+                        if #ar.ambigNotes < 3 then
+                            ar.ambigNotes[#ar.ambigNotes + 1] = {
+                                name = name, count = #hits, script = fullName, line = line,
+                            }
                         end
                     end
                 end
-                -- listeners / handlers
-                for _, lp in ipairs(LISTENER_PATTERNS) do
-                    local init2 = 1
-                    while true do
-                        local s, e, obj = src:find(lp.pat, init2)
-                        if not s then break end
-                        init2 = e + 1
-                        local rec = resolveTarget(obj, lp.classes)
-                        if rec then
-                            addUsage(rec, "listens", lp.method, s, src, nil)
+                for _, ev in ipairs(events) do
+                    if ev.kind == "assign" then
+                        local sc = ev.scope or 0
+                        local newRec, newName, newPath = nil, nil, nil
+                        if not ev.declOnly then
+                            local rec = resolveExpr(ev.rhs, nil, ev.pos, sc)
+                            if rec then
+                                newRec = rec
+                                newName = rec.name
+                            else
+                                local norm, unknown = hcpRemoteNorm(ev.rhs, getPathAt(sc, ev.pos))
+                                if not unknown then
+                                    local trimmedRhs = hcpTrim(ev.rhs)
+                                    local isRs = trimmedRhs == "ReplicatedStorage"
+                                        or trimmedRhs == "game.ReplicatedStorage"
+                                        or trimmedRhs:match('^game%s*:%s*GetService%s*%(%s*["\']ReplicatedStorage["\']%s*%)$') ~= nil
+                                    local looksFolder = trimmedRhs:find("WaitForChild", 1, true) ~= nil
+                                        or trimmedRhs:find("FindFirstChild", 1, true) ~= nil
+                                        or trimmedRhs:find("ReplicatedStorage", 1, true) ~= nil
+                                        or aliasEventFor(trimmedRhs, sc, ev.pos) ~= nil
+                                    if isRs then
+                                        newPath = ""
+                                    elseif norm ~= "" and (looksFolder or isRemoteFolderPrefix(norm)) then
+                                        newPath = norm
+                                    end
+                                end
+                            end
+                        end
+                        -- every assignment replaces the variable's prior alias
+                        -- in this scope; non-remote RHS records rec/path nil
+                        -- (clears the alias at this position).
+                        local vars = aliasByScope[sc]
+                        if not vars then vars = {}; aliasByScope[sc] = vars end
+                        local list = vars[ev.var]
+                        if not list then list = {}; vars[ev.var] = list end
+                        list[#list + 1] = {
+                            pos = ev.pos, rec = newRec, name = newName, path = newPath,
+                        }
+                    else
+                        local pre = src:sub(math.max(1, ev.startPos - 9), ev.startPos - 1)
+                        if not pre:match("function%s*$") then
+                            local rec, hits, ambName = resolveExpr(ev.expr, ev.classes, ev.pos, ev.scope or 0)
+                            if rec then
+                                addUsage(rec, ev.kind == "fire" and "fires" or "listens",
+                                    ev.method, ev.pos, src, ev.args)
+                            elseif hits then
+                                noteAmbiguous(hits, ambName, ev.pos, src)
+                            end
+                        end
+                    end
+                end
+                -- weak wrapper mentions: exact remote name (6+ chars) appearing
+                -- as a quoted string in this script. Never counted as a
+                -- fire/listen; max 3 mentions per remote; skipped for remotes
+                -- already linked from this script. Short (<6) names are
+                -- deliberately ignored (noise cut, never force-linked).
+                -- Newline between paired quotes = not a string literal: move on
+                -- one character and retry (apostrophes in comments like "-- don't").
+                local minit = 1
+                while true do
+                    local qs = src:find('["\']', minit)
+                    if not qs then break end
+                    local q = src:sub(qs, qs)
+                    local close = src:find(q, qs + 1, true)
+                    if not close then
+                        minit = qs + 1
+                    else
+                        local lit = src:sub(qs + 1, close - 1)
+                        if lit:find("\n", 1, true) or lit:find("\r", 1, true) then
+                            minit = qs + 1
+                        else
+                            minit = close + 1
+                            if #lit >= 6 and byName[lit] then
+                                for _, mrec in ipairs(byName[lit]) do
+                                    if not scriptUsedRecs[mrec] then
+                                        local mline = hcpLineOf(src, qs)
+                                        local dup = false
+                                        for _, ex in ipairs(mrec.mentions) do
+                                            if ex.script == fullName and ex.line == mline then dup = true; break end
+                                        end
+                                        if not dup and #mrec.mentions < 3 then
+                                            mrec.mentions[#mrec.mentions + 1] = {
+                                                script = fullName, line = mline,
+                                            }
+                                        end
+                                    end
+                                end
+                            end
                         end
                     end
                 end
@@ -15561,19 +16220,27 @@ do
         push("   every RemoteEvent/RemoteFunction/Unreliable/Bindable under ReplicatedStorage,")
         push("   mapped to client scripts that fire/invoke/listen + first literal args.")
         push("   observation only — no remote firing; trigger interactions by hand.")
-        push(string.format("   remotes: %d total · mapped client scripts: %d · usage links: %d · winter-marked: %d%s",
-            #remotes, mappedScripts, linkCount, winterMarked,
+        push(string.format("   remotes: %d unique · GUID-dup trees collapsed: %d · mapped client scripts: %d · usage links: %d · winter-marked: %d%s",
+            #remotes, dupeTrees, mappedScripts, linkCount, winterMarked,
             budgetCut and " · budget cut" or ""))
+        push("   weaker 'name mentioned' lines are quoted-string mentions only — not confirmed calls.")
         push("")
         local maxShow = 20
+        local displayPool = math.min(#remotes, 400)
         for i, r in ipairs(remotes) do
-            if i > maxShow then
-                push(string.format("   ...and %d more remote(s) not shown", #remotes - maxShow))
+            if i > maxShow or i > displayPool then
+                local shownCount = math.min(maxShow, displayPool)
+                push(string.format("   ...and %d more remote(s) not shown (showing %d of %d remotes; display pool %d)",
+                    #remotes - shownCount, shownCount, #remotes, 400))
                 break
             end
             local winterTag = r.winterWord and ("  [winter-event keyword: " .. tostring(r.winterWord) .. "]") or ""
-            push(string.format("   [%d] %s  (%s)%s", i, tostring(r.path):sub(1, 78), r.class, winterTag))
-            if #r.fires == 0 and #r.listens == 0 then
+            local copyTag = ""
+            if (r.copies or 1) > 1 then copyTag = string.format("  [x%d copies]", r.copies) end
+            push(string.format("   [%d] %s  (%s)%s%s", i, tostring(r.path):sub(1, 78), r.class, winterTag, copyTag))
+            local hasUsage = #r.fires > 0 or #r.listens > 0
+            local hasMentions = r.mentions and #r.mentions > 0
+            if not hasUsage and not hasMentions then
                 push("       no client fire/listen call found (possibly server-side or alias-resolved)")
             else
                 if #r.fires > 0 then
@@ -15597,6 +16264,19 @@ do
                         push(string.format("         · %s line %d · %s",
                             tostring(u.script):sub(1, 62), u.line or 0, u.method))
                     end
+                end
+                if hasMentions then
+                    push(string.format("       weaker name mentions (%d, not confirmed calls):", #r.mentions))
+                    for _, m in ipairs(r.mentions) do
+                        push(string.format("         · name mentioned in %s line %d (not a confirmed call)",
+                            tostring(m.script):sub(1, 62), m.line or 0))
+                    end
+                end
+            end
+            if r.ambigNotes and #r.ambigNotes > 0 then
+                for _, a in ipairs(r.ambigNotes) do
+                    push(string.format('       ambiguous (%d): name "%s" matches %d paths - not linked (%s line %d)',
+                        a.count, tostring(a.name):sub(1, 32), a.count, tostring(a.script):sub(1, 50), a.line or 0))
                 end
             end
         end

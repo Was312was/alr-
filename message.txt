@@ -353,6 +353,24 @@
                lastFullReport (Deep Analyze report) because net/state buffers are
                separate and only rendered by DUMP NET / DUMP STATE. Also keeps
                existing liveLog section when no lastFullReport. No other changes.
+    v20.43.63: (OpenCode-lane) cleanup after H5 review + .62 known miss:
+               - hcpCanonRemotePath: removed the guid<digit> word-strip rule
+                 (it mangled normal names like MyGuid2Folder / Guid2Folder
+                 because F is a hex letter; GuideClaim/GuidedTour/DeadDrop/
+                 FaceCheck stay untouched too). Whole hyphenated UUID / whole
+                 24+ hex parent segment / embedded hyphenated UUID cleanup
+                 stays; last segment is never changed.
+               - scope tracker now collects function parameter names as cleared
+                 aliases in the function scope, so `local function b(v1)` no
+                 longer links an outer v1 alias (Claude T4 miss). A parameter
+                 can still be reassigned to a remote inside the function.
+               - HIDDEN ASSET IDS partial-scan wording: dropped the inaccurate
+                 're-run for full coverage' suffix (a re-run restarts the same
+                 scan with the same 1s deadline).
+               No pumpAt/yield change here - the lag fix is v20.43.64 behind
+               _G.BA_PUMP_EVERY (default 0.05; 0 = pause every script) with the
+               value printed next to MODE in PHASE TIMINGS. Speedup not measured
+               yet; .57-.63 all await a real in-game run.
     v20.43.62: (OpenCode-lane) H5 remote alias resolution (read-only source
                text only; no remote firing, no new top-level locals). Reworked
                hcpBuildRemoteInventoryLines + hcpRemoteNameFromExpr/norm/canon:
@@ -1277,7 +1295,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.43.62"
+local ANALYZER_VERSION = "v20.43.63"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -15425,11 +15443,12 @@ do
     -- scripts that fire/invoke/listen to them via literal/alias resolution,
     -- extracting first literal args. No remote is ever fired.
     -- v20.43.62 (H5): remote alias resolution helpers (read-only, source text only).
-    -- Canonical remote path: drop GUID segments and strip embedded GUID tokens
-    -- (e.g. ReplicatedStorage.{GUID}.Remotes.Claim, _GUID123_Remotes.Claim and
-    -- ReplicatedStorage.Remotes.Claim all become ReplicatedStorage.Remotes.Claim).
-    -- The compare key is the trailing path after the GUID part + class, never
-    -- the last name alone (Shop.Claim and Quest.Claim stay distinct).
+    -- Canonical remote path: clean PARENT segments only (drop whole hyphenated
+    -- UUID / whole 24+ hex segments, strip embedded hyphenated UUIDs); the last
+    -- segment (remote name) is NEVER changed. E.g. ReplicatedStorage.{GUID}.
+    -- Remotes.Claim and ReplicatedStorage.Remotes.Claim both become
+    -- ReplicatedStorage.Remotes.Claim; Guide/Guid2/MyGuid2Folder/DeadDrop stay
+    -- untouched. Compare key = cleaned path + class, never last name alone.
     local function hcpCanonRemotePath(path)
         local segs = {}
         for seg in tostring(path or ""):gmatch("[^%.]+") do segs[#segs + 1] = seg end
@@ -15448,12 +15467,10 @@ do
                     local hadGuid = false
                     local s2, n2 = normSeg:gsub("%x+%-%x+%-%x+%-%x+%-%x+", "")
                     if n2 > 0 then hadGuid = true; normSeg = s2 end
-                    -- GUID token requires a digit IMMEDIATELY after 'guid'
-                    -- (guid%d), so GuideClaim / GuidedTour / Guide_Start survive.
-                    local s3, n3 = normSeg:gsub("[Gg][Uu][Ii][Dd]%d[%x]*_?", "")
-                    if n3 > 0 then hadGuid = true; normSeg = s3 end
-                    -- NOTE: no generic hex-substring stripping (24+ hex only
-                    -- applies to a whole segment, handled by isWholeGuid above).
+                    -- NOTE: no 'guid<digit>' word stripping (it ate MyGuid2Folder /
+                    -- Guid2Folder because F is hex) and no generic hex-substring
+                    -- stripping. Only whole hyphenated UUID / whole 24+ hex segment
+                    -- (isWholeGuid above) and embedded hyphenated UUIDs are cleaned.
                     if hadGuid then
                         normSeg = normSeg:gsub("^[_-]+", ""):gsub("[_-]+$", "")
                     end
@@ -15810,6 +15827,7 @@ do
         -- separate). Source text only.
         local function assignEventScopes(srcText, events)
             local scopeParent = {}
+            local scopeParams = {}
             local stack = {}
             local nextId = 0
             local pendingDo = 0
@@ -15878,7 +15896,48 @@ do
                     while j <= n and srcText:sub(j, j):match("[%w_]") do j = j + 1 end
                     local word = srcText:sub(i, j - 1)
                     setUpto(i)
-                    if word == "function" or word == "if" then
+                    if word == "function" then
+                        push()
+                        -- v20.43.63: function parameters shadow/clear outer aliases
+                        -- in the new scope (T4: function b(v1) must not inherit
+                        -- the outer v1 alias).
+                        local ps = j
+                        while ps <= n do
+                            local pc = srcText:sub(ps, ps)
+                            if pc ~= " " and pc ~= "\t" and pc ~= "\r" and pc ~= "\n" then break end
+                            ps = ps + 1
+                        end
+                        if ps <= n and srcText:sub(ps, ps) ~= "(" then
+                            local pj = ps
+                            while pj <= n and srcText:sub(pj, pj):match("[%w_%.:]") do pj = pj + 1 end
+                            ps = pj
+                            while ps <= n do
+                                local pc = srcText:sub(ps, ps)
+                                if pc ~= " " and pc ~= "\t" and pc ~= "\r" and pc ~= "\n" then break end
+                                ps = ps + 1
+                            end
+                        end
+                        if ps <= n and srcText:sub(ps, ps) == "(" then
+                            local depth = 1
+                            local pe = ps + 1
+                            while pe <= n and depth > 0 do
+                                local pc = srcText:sub(pe, pe)
+                                if pc == "(" then depth = depth + 1
+                                elseif pc == ")" then depth = depth - 1 end
+                                if depth > 0 then pe = pe + 1 end
+                            end
+                            local closePos = (depth == 0) and pe or n
+                            local paramText = srcText:sub(ps + 1, closePos - 1)
+                            local sid = stack[#stack]
+                            if sid then
+                                scopeParams[sid] = scopeParams[sid] or {}
+                                for part in paramText:gmatch("[^,]+") do
+                                    local pn = hcpTrim(part):match("^([%a_][%w_]*)")
+                                    if pn then scopeParams[sid][pn] = true end
+                                end
+                            end
+                        end
+                    elseif word == "if" then
                         push()
                     elseif word == "for" or word == "while" then
                         push()
@@ -15896,7 +15955,7 @@ do
                 end
             end
             setUpto(n + 1)
-            return scopeParent
+            return scopeParent, scopeParams
         end
 
         local scripts = hcpCollectClientScripts()
@@ -16006,23 +16065,29 @@ do
                     if a.kind == b.kind then return false end
                     return a.kind == "assign"
                 end)
-                local scopeParent = assignEventScopes(src, events)
+                local scopeParent, scopeParams = assignEventScopes(src, events)
                 -- scope-aware alias storage: aliasByScope[scope][var] = ordered events
                 local aliasByScope = {}
+                local PARAM_CLEAR_EVENT = { pos = -1, rec = nil, name = nil, path = nil }
                 local function aliasEventFor(varName, scopeId, atPos)
                     local sc = scopeId or 0
                     local guard = 0
                     while sc ~= nil and guard < 96 do
                         guard = guard + 1
+                        local found = nil
                         local vars = aliasByScope[sc]
                         if vars then
                             local list = vars[varName]
                             if list then
                                 for li = #list, 1, -1 do
                                     local le = list[li]
-                                    if le.pos <= atPos then return le end
+                                    if le.pos <= atPos then found = le; break end
                                 end
                             end
+                        end
+                        if found then return found end
+                        if scopeParams and scopeParams[sc] and scopeParams[sc][varName] then
+                            return PARAM_CLEAR_EVENT
                         end
                         if sc == 0 then break end
                         sc = scopeParent[sc] or 0
@@ -16492,7 +16557,7 @@ do
         end
         if #records == 0 then
             if hitLimit or visited < #descs then
-                push(string.format("   HIDDEN ASSET IDS: partial scan (visited %d of %d ws instances; 0 matches so far - time limit) - re-run for full coverage",
+                push(string.format("   HIDDEN ASSET IDS: partial scan (visited %d of %d ws instances; 0 matches so far - time limit)",
                     visited, #descs))
                 push("")
             end

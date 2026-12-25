@@ -353,6 +353,44 @@
                lastFullReport (Deep Analyze report) because net/state buffers are
                separate and only rendered by DUMP NET / DUMP STATE. Also keeps
                existing liveLog section when no lastFullReport. No other changes.
+    v20.43.67: (OpenCode-lane) read-only scanner fixes from a small simplified
+               3-quest test place (v20.43.66 FULL-mode evidence):
+               - Hidden Content Predictor mirror-script dedupe: reuses the .66
+               canonical mirror-pair mapping (hcpCanonMirrorScript; Players.
+               PlayerScripts/PlayerGui/Backpack <-> Starter*); same call/line/
+               name shows once, display prefers runtime Players.<me> path.
+               Fixes duplicate QuestNotify entry.
+               - Hidden Content Predictor TIMED BUCKET (after MEDIUM): literal
+               WaitForChild(name, N) with numeric 0 < N <= 30 is no longer
+               dropped as short-timeout; shows name, parent status, timeout
+               ("gives up after 10s"), max 10 shown + "...and N more". Only
+               names NOT present at scan time are listed; present timed waits
+               are hidden and counted as timed-present in the header. Confirmed
+               missing (parent resolved, child absent) sort before unknown-parent
+               entries, which are marked "not checked, parent unknown".
+               Timeout > 30 stays MEDIUM; no/nil timeout stays STRONG; timeout
+               0 goes to WEAK as an immediate presence check; non-numeric or
+               negative timeout stays dropped; stop-word/parent filters unchanged.
+               - Interactive Object Coordinate Checklist: already-listed
+               BaseParts with a TouchTransmitter child are tagged [TouchPad]
+               instead of [NamedPart]; inclusion rules unchanged (a kill brick
+               or floor without a name/tag/invisible match is NOT added).
+               - SEQUENCE CANDIDATES heading relabeled "order YOU touched them
+               (not the answer; server checks sequence)" so observed touch
+               order is not read as the solved sequence.
+               Known limits: click order, pad order and vault code are
+               server-only and not observable read-only; the report surfaces
+               interaction points, never guesses the sequence.
+               Speed evidence for .64 pumpAt (same session, FULL auto, no
+               re-exec, small place ws=393/scripts=62; warm-up ran 12:28:41 but
+               was not saved, measured pair is post-warm-up): four script scan
+               passes 840ms (pumpEvery=0) -> 8ms (pumpEvery=0.05); TOTAL 2853ms
+               -> 1585ms (-1268ms, -44.4%); verified floor on this small place,
+               expected to grow with script count but unmeasured on large
+               places. Reports differed only in live-GC closure refs (2 vs 3,
+               non-deterministic) + dwell timer + diag timestamp, unrelated to
+               the yield change.
+               No other behavior changes; no new top-level locals.
     v20.43.66: (OpenCode-lane) small report fixes from the v20.43.64/.65 run set:
                - LITE refusal message now explains the switch: "set
                  _G.BA_LITE=false (false requires the allowlist file), or for
@@ -1380,7 +1418,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.43.66"
+local ANALYZER_VERSION = "v20.43.67"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -12219,6 +12257,42 @@ do
     local HCP_LocalPlayer = HCP_Players.LocalPlayer
     HiddenContentPredictor = {}
 
+    -- v20.43.67: shared mirror-script mapping (also used by Remote Inventory
+    -- from v20.43.66). Players.<me>.PlayerScripts.X / PlayerGui.X / Backpack.X
+    -- and their Starter* template copies share one canonical key; the display
+    -- path prefers the runtime Players.<me> path.
+    local function hcpRuntimePlayerName()
+        local n = nil
+        pcall(function()
+            n = (HCP_LocalPlayer and HCP_LocalPlayer.Name)
+                or (Players and Players.LocalPlayer and Players.LocalPlayer.Name) or nil
+        end)
+        return n
+    end
+    local function hcpCanonMirrorScript(name, lpNameOpt)
+        local s = tostring(name or "")
+        local lpName = lpNameOpt or hcpRuntimePlayerName()
+        local _pname, rest = s:match("^Players%.([^%.]+)%.PlayerScripts%.(.+)$")
+        if rest then return "StarterPlayer.StarterPlayerScripts." .. rest, s end
+        _pname, rest = s:match("^Players%.([^%.]+)%.PlayerGui%.(.+)$")
+        if rest then return "StarterGui." .. rest, s end
+        _pname, rest = s:match("^Players%.([^%.]+)%.Backpack%.(.+)$")
+        if rest then return "StarterPack." .. rest, s end
+        rest = s:match("^StarterPlayer%.StarterPlayerScripts%.(.+)$")
+        if rest then
+            return s, (lpName and ("Players." .. tostring(lpName) .. ".PlayerScripts." .. rest) or s)
+        end
+        rest = s:match("^StarterGui%.(.+)$")
+        if rest then
+            return s, (lpName and ("Players." .. tostring(lpName) .. ".PlayerGui." .. rest) or s)
+        end
+        rest = s:match("^StarterPack%.(.+)$")
+        if rest then
+            return s, (lpName and ("Players." .. tostring(lpName) .. ".Backpack." .. rest) or s)
+        end
+        return s, s
+    end
+
     local function hcpTrim(s)
         return (tostring(s or ""):gsub("^%s+", ""):gsub("%s+$", ""))
     end
@@ -13101,7 +13175,7 @@ do
             droppedStop = 0, droppedParent = 0, droppedTimeout = 0,
             dynamicPrefixes = 0,
         }
-        local buckets = { strong = {}, medium = {}, weak = {} }
+        local buckets = { strong = {}, medium = {}, timed = {}, weak = {} }
         local list = hcpCollectClientScripts()
         stats.candidates = #list
         local selected = {}
@@ -13136,8 +13210,12 @@ do
                                 bucket = "strong"; callNote = "nil timeout (infinite)"
                             else
                                 local t = tonumber(argTrim)
-                                if t and t > 30 then
+                                if t == 0 then
+                                    bucket = "weak"; callNote = "timeout 0s (immediate presence check)"
+                                elseif t and t > 30 then
                                     bucket = "medium"; callNote = "timeout " .. argTrim .. "s"
+                                elseif t and t > 0 then
+                                    bucket = "timed"; callNote = "gives up after " .. argTrim .. "s"
                                 else
                                     bucket = nil; stats.droppedTimeout = stats.droppedTimeout + 1
                                 end
@@ -13264,8 +13342,12 @@ do
                                 bucket = "strong"
                             else
                                 local t = tonumber(timeoutArg)
-                                if t and t > 30 then
+                                if t == 0 then
+                                    bucket = "weak"
+                                elseif t and t > 30 then
                                     bucket = "medium"
+                                elseif t and t > 0 then
+                                    bucket = "timed"
                                 else
                                     stats.droppedTimeout = stats.droppedTimeout + 1
                                 end
@@ -13294,8 +13376,10 @@ do
                                             note = "dynamic prefix; no timeout"
                                         elseif timeoutArg:lower() == "nil" then
                                             note = "dynamic prefix; nil timeout (infinite)"
+                                        elseif tonumber(timeoutArg) == 0 then
+                                            note = "dynamic prefix; timeout 0s (immediate presence check)"
                                         else
-                                            note = "dynamic prefix; timeout " .. timeoutArg .. "s"
+                                            note = "dynamic prefix; gives up after " .. timeoutArg .. "s"
                                         end
                                     else
                                         note = (hcpTrim(parts[2] or ""):lower() == "true")
@@ -13356,6 +13440,64 @@ do
             end
         end
         return buckets, stats, t0
+    end
+
+    -- v20.43.67: mirror-script dedupe for Scanner 1 hits (uses the shared
+    -- hcpCanonMirrorScript pair mapping). Same line + name + callText shows
+    -- once; the displayed source prefers the runtime Players.<me> path.
+    function HiddenContentPredictor.dedupeMirrorHits(buckets)
+        local lpName = hcpRuntimePlayerName()
+        local seenHits = {}
+        for _, bname in ipairs({ "strong", "medium", "timed", "weak" }) do
+            local list = buckets[bname] or {}
+            local kept = {}
+            for _, h in ipairs(list) do
+                local canonPath, displayPath = hcpCanonMirrorScript(h.source, lpName)
+                local key = canonPath .. "|" .. tostring(h.line or 0) .. "|"
+                    .. tostring(h.name or "") .. "|" .. tostring(h.callText or "")
+                local first = seenHits[key]
+                if not first then
+                    h.source = displayPath
+                    seenHits[key] = h
+                    kept[#kept + 1] = h
+                else
+                    local firstPath = tostring(first.source or "")
+                    if firstPath:sub(1, 8) ~= "Players."
+                       and tostring(displayPath):sub(1, 8) == "Players." then
+                        first.source = displayPath
+                    end
+                end
+            end
+            buckets[bname] = kept
+        end
+        return buckets
+    end
+    -- v20.43.67: TIMED bucket lists only names that do NOT exist at scan time
+    -- (present timed waits are normal engine waits; hidden and counted).
+    -- Unknown parent (resolver chain did not resolve) cannot be checked and is
+    -- flagged so it sorts after confirmed-missing hits.
+    function HiddenContentPredictor.filterTimedHits(buckets)
+        local kept = {}
+        local hidden = 0
+        for _, h in ipairs(buckets.timed or {}) do
+            local present = false
+            local unknownParent = (not h.parentPath or h.parentPath == "")
+            if not unknownParent then
+                local pinst = hcpFindInstanceByPath(h.parentPath)
+                if pinst and not h.dynamic then
+                    local okF, ch = pcall(function() return pinst:FindFirstChild(h.name) end)
+                    if okF and ch then present = true end
+                end
+            end
+            if present then
+                hidden = hidden + 1
+            else
+                h.timedUnknownParent = unknownParent
+                kept[#kept + 1] = h
+            end
+        end
+        buckets.timed = kept
+        return hidden
     end
 
     -- v20.43.6: (J) HIDDEN / DISABLED UI PRE-SCAN (pre-pop, read-only)
@@ -15054,6 +15196,14 @@ do
                             if not skipPart then
                                 local invisible = false
                                 pcall(function() invisible = (d.Transparency or 0) >= 0.95 end)
+                                local isTouchPad = false
+                                pcall(function()
+                                    for _, ch in ipairs(d:GetChildren()) do
+                                        if ch.ClassName == "TouchTransmitter" then
+                                            isTouchPad = true; break
+                                        end
+                                    end
+                                end)
                                 local nameScore = hcpObjNameScore(d.Name)
                                 local tagScore = 0
                                 pcall(function()
@@ -15070,9 +15220,12 @@ do
                                     if invisible then score = score + 3;
                                         pcall(function() if d.CanTouch then score = score + 1 end end)
                                     end
+                                    if isTouchPad then score = score + 1 end
                                     score = score + nameScore + tagScore
                                     if score > 0 then
-                                        local kind = invisible and "InvisiblePart" or (tagScore > 0 and "TaggedPart" or "NamedPart")
+                                        local kind = invisible and "InvisiblePart"
+                                            or (isTouchPad and "TouchPad"
+                                            or (tagScore > 0 and "TaggedPart" or "NamedPart"))
                                         addRec(d, kind, tostring(d.Name), score, d.Position)
                                     end
                                 end
@@ -15111,7 +15264,7 @@ do
         push("============================================================")
         push("  INTERACTIVE OBJECT COORDINATE CHECKLIST (read-only)        ")
         push("============================================================")
-        push("   invisible parts, prompts, click-detectors, tagged and quest-named")
+        push("   invisible parts, touch pads, prompts, click-detectors, tagged and quest-named")
         push("   objects grouped by zone. observations only - the player performs")
         push("   every interaction; no prompts are triggered by the analyzer.")
         push(string.format("   objects: %d · zones: %d · top %d zone(s) shown",
@@ -16203,26 +16356,7 @@ do
                 or (Players and Players.LocalPlayer and Players.LocalPlayer.Name) or nil
         end)
         local function hcpCanonScriptPath(name)
-            local s = tostring(name or "")
-            local _pname, rest = s:match("^Players%.([^%.]+)%.PlayerScripts%.(.+)$")
-            if rest then return "StarterPlayer.StarterPlayerScripts." .. rest, s end
-            _pname, rest = s:match("^Players%.([^%.]+)%.PlayerGui%.(.+)$")
-            if rest then return "StarterGui." .. rest, s end
-            _pname, rest = s:match("^Players%.([^%.]+)%.Backpack%.(.+)$")
-            if rest then return "StarterPack." .. rest, s end
-            rest = s:match("^StarterPlayer%.StarterPlayerScripts%.(.+)$")
-            if rest then
-                return s, (lpRuntimeName and ("Players." .. tostring(lpRuntimeName) .. ".PlayerScripts." .. rest) or s)
-            end
-            rest = s:match("^StarterGui%.(.+)$")
-            if rest then
-                return s, (lpRuntimeName and ("Players." .. tostring(lpRuntimeName) .. ".PlayerGui." .. rest) or s)
-            end
-            rest = s:match("^StarterPack%.(.+)$")
-            if rest then
-                return s, (lpRuntimeName and ("Players." .. tostring(lpRuntimeName) .. ".Backpack." .. rest) or s)
-            end
-            return s, s
+            return hcpCanonMirrorScript(name, lpRuntimeName)
         end
 
         local seenUse = {}
@@ -16893,10 +17027,21 @@ do
         local out = {}
         local function push(s) out[#out + 1] = s end
 
+        -- v20.43.67: mirror-script dedupe (Players.<me>.PlayerScripts.X vs
+        -- StarterPlayer.StarterPlayerScripts.X; PlayerGui/StarterGui;
+        -- Backpack/StarterPack). Same call/line/name in mirrored copies shows
+        -- once; display prefers the runtime Players.<me> path.
+        HiddenContentPredictor.dedupeMirrorHits(buckets)
+
+        -- v20.43.67: TIMED bucket lists only names that do NOT exist at scan
+        -- time (present timed waits are normal engine waits and are hidden,
+        -- with a count in the header). Dynamic prefixes cannot be checked.
+        local timedPresentHidden = HiddenContentPredictor.filterTimedHits(buckets)
+
         -- v20.43.3: Giftsplosion preload — winter-keyword hits sort first within
         -- each bucket (bucket semantics unchanged; evidence marking only).
         local winterMarked = 0
-        for _, bname in ipairs({ "strong", "medium", "weak" }) do
+        for _, bname in ipairs({ "strong", "medium", "timed", "weak" }) do
             local list = buckets[bname]
             for idx, h in ipairs(list) do
                 h._ord = idx
@@ -16905,6 +17050,11 @@ do
             table.sort(list, function(a, b)
                 local aw, bw = a.winterWord ~= nil, b.winterWord ~= nil
                 if aw ~= bw then return aw end
+                if bname == "timed" then
+                    local au = a.timedUnknownParent == true
+                    local bu = b.timedUnknownParent == true
+                    if au ~= bu then return not au end
+                end
                 return (a._ord or 0) < (b._ord or 0)
             end)
         end
@@ -16921,9 +17071,9 @@ do
         push(string.format("   client scripts: %d candidate(s) · scanned %d · source read %d · skipped %d%s",
             stats.candidates, stats.scanned, stats.sourceRead, stats.sourceSkipped,
             stats.budgetCut and " · budget cut" or ""))
-        push(string.format("   hits: strong %d · medium %d · weak %d · dynamic-prefix %d · winter-marked %d  (dropped: stop %d · parent-filter %d · short-timeout %d)",
-            #buckets.strong, #buckets.medium, #buckets.weak, stats.dynamicPrefixes or 0,
-            winterMarked, stats.droppedStop, stats.droppedParent, stats.droppedTimeout))
+        push(string.format("   hits: strong %d · medium %d · timed %d · weak %d · dynamic-prefix %d · winter-marked %d  (dropped: stop %d · parent-filter %d · non-static timeout %d · timed-present %d)",
+            #buckets.strong, #buckets.medium, #buckets.timed, #buckets.weak, stats.dynamicPrefixes or 0,
+            winterMarked, stats.droppedStop, stats.droppedParent, stats.droppedTimeout, timedPresentHidden))
         push(string.format("   winter-event preload: +2 relevance for %d winter keyword(s); marked hits sort first",
             #WINTER_EVENT_WORDS))
         push("")
@@ -16966,7 +17116,11 @@ do
                     push(string.format("    parent: %s  [%s]", h.parentPath, status))
                 else
                     local note = h.unresolved or "resolver chain did not resolve"
-                    push(string.format("    parent: unknown  [resolver chain hit %s]", note))
+                    if h.timedUnknownParent then
+                        push(string.format("    parent: unknown  [not checked, parent unknown - %s]", note))
+                    else
+                        push(string.format("    parent: unknown  [resolver chain hit %s]", note))
+                    end
                 end
                 local srcShort = tostring(h.source or "?")
                 if #srcShort > 78 then srcShort = srcShort:sub(1, 75) .. "..." end
@@ -16993,9 +17147,10 @@ do
 
         emitBucket("STRONG BUCKET (infinite WaitForChild)", buckets.strong, 12)
         emitBucket("MEDIUM BUCKET (timeout > 30, or FindFirstChild recursive)", buckets.medium, 12)
+        emitBucket("TIMED BUCKET (WaitForChild timeout <= 30s — missing expected object)", buckets.timed, 10)
         emitBucket("WEAK BUCKET (FindFirstChild non-recursive — often noise)", buckets.weak, 8)
 
-        if #buckets.strong == 0 and #buckets.medium == 0 and #buckets.weak == 0 then
+        if #buckets.strong == 0 and #buckets.medium == 0 and #buckets.timed == 0 and #buckets.weak == 0 then
             push("   (no WaitForChild/FindFirstChild references survived the filters in the scanned client scripts)")
             push("")
         end
@@ -26273,7 +26428,7 @@ local function buildGui()
                     push("   dot = short ON · dash = long ON · / = letter gap")
                 end
                 if #(s.sequences or {}) > 0 then
-                    push("🔗 SEQUENCE CANDIDATES:")
+                    push("🔗 SEQUENCE CANDIDATES — order YOU touched them (not the answer; server checks sequence):")
                     local shown = 0
                     for i = #s.sequences, 1, -1 do
                         if shown >= 6 then break end

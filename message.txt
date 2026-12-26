@@ -353,6 +353,35 @@
                lastFullReport (Deep Analyze report) because net/state buffers are
                separate and only rendered by DUMP NET / DUMP STATE. Also keeps
                existing liveLog section when no lastFullReport. No other changes.
+    v20.43.68: (OpenCode-lane) Hidden Content Predictor exists-at-scan filter
+               now applies to STRONG, MEDIUM, TIMED and WEAK (was TIMED only):
+               - One shared filterPresentHits (filterTimedHits kept as alias)
+               checks that the hit's parent was really resolved at scan time and
+               that the exact expected child exists under that parent. Only then
+               is the entry hidden; the total is reported in the header as
+               existing-hidden (replaces timed-present). WEAK uses the same
+               filter (FindFirstChild on an existing object is not a clue).
+               - Unknown parent (resolver chain unresolved) is never checked or
+               hidden; kept and marked "not checked, parent unknown - <note>",
+               sorted after confirmed-missing entries in every bucket. Missing
+               parent at scan time is kept (with existing NOT present / NOT in
+               workspace yet status); same name under a different parent is
+               kept because only the hit's own parent is checked.
+               - StreamingEnabled: for kept hits whose parent path is in
+               Workspace (hcpIsWorkspacePath), missing parent or child lines add
+               "may just be streamed out" when workspace.StreamingEnabled is
+               true. ReplicatedStorage (and other non-workspace) entries never
+               get that note.
+               - Dynamic-prefix entries are never hidden on the prefix alone:
+               they are hidden only if a concrete full name is matched under the
+               resolved parent (current dynamic hits carry "prefix*" -> kept).
+               - Kept hits with a resolved parent now say whether the expected
+               child was not found ("parent exists, expected child not found at
+               scan time") or dynamic prefix not checked; an existing child line
+               is only a safety fallback (normally filtered before emit).
+               Known limit unchanged: server-only validation is not observable
+               read-only; report surfaces expected references, not sequence logic.
+               No other behavior changes; no new top-level locals.
     v20.43.67: (OpenCode-lane) read-only scanner fixes from a small simplified
                3-quest test place (v20.43.66 FULL-mode evidence):
                - Hidden Content Predictor mirror-script dedupe: reuses the .66
@@ -1418,7 +1447,7 @@ local PlaceId     = game.PlaceId
 
 -- single source of truth for every forensic stamp (diag dumps, winner diffs,
 -- passive snapshots). bump this, not individual literals.
-local ANALYZER_VERSION = "v20.43.67"
+local ANALYZER_VERSION = "v20.43.68"
 -- v20.32.0: quest-table entries found for the badge currently analysed. Set by
 -- buildQuestDefinitionText, consumed by QIE.synthesize (★ QUEST lead).
 _LAST_QUEST_MATCHES = {}
@@ -13472,33 +13501,48 @@ do
         end
         return buckets
     end
-    -- v20.43.67: TIMED bucket lists only names that do NOT exist at scan time
-    -- (present timed waits are normal engine waits; hidden and counted).
-    -- Unknown parent (resolver chain did not resolve) cannot be checked and is
-    -- flagged so it sorts after confirmed-missing hits.
-    function HiddenContentPredictor.filterTimedHits(buckets)
-        local kept = {}
+    -- v20.43.68: one shared exists-at-scan filter for all HCP buckets
+    -- (strong, medium, timed, weak). A hit is hidden only when its parent was
+    -- really resolved AND the expected child exists under that parent now.
+    -- Unknown parent is kept and flagged so it sorts after confirmed-missing;
+    -- dynamic prefixes are never hidden on the prefix alone (full name only).
+    function HiddenContentPredictor.filterPresentHits(buckets)
         local hidden = 0
-        for _, h in ipairs(buckets.timed or {}) do
-            local present = false
-            local unknownParent = (not h.parentPath or h.parentPath == "")
-            if not unknownParent then
-                local pinst = hcpFindInstanceByPath(h.parentPath)
-                if pinst and not h.dynamic then
-                    local okF, ch = pcall(function() return pinst:FindFirstChild(h.name) end)
-                    if okF and ch then present = true end
+        for _, bname in ipairs({ "strong", "medium", "timed", "weak" }) do
+            local kept = {}
+            for _, h in ipairs(buckets[bname] or {}) do
+                local present = false
+                local unknownParent = (not h.parentPath or h.parentPath == "")
+                if not unknownParent then
+                    local pinst = hcpFindInstanceByPath(h.parentPath)
+                    if pinst then
+                        if h.dynamic then
+                            -- never hide on prefix alone; only a concrete full
+                            -- name match can hide a dynamic entry
+                            if h.name and h.name:sub(-1) ~= "*" then
+                                local okF, ch = pcall(function() return pinst:FindFirstChild(h.name) end)
+                                if okF and ch then present = true end
+                            end
+                        else
+                            local okF, ch = pcall(function() return pinst:FindFirstChild(h.name) end)
+                            if okF and ch then present = true end
+                        end
+                    end
+                end
+                if present then
+                    hidden = hidden + 1
+                else
+                    h.presentUnknownParent = unknownParent
+                    h.timedUnknownParent = unknownParent
+                    kept[#kept + 1] = h
                 end
             end
-            if present then
-                hidden = hidden + 1
-            else
-                h.timedUnknownParent = unknownParent
-                kept[#kept + 1] = h
-            end
+            buckets[bname] = kept
         end
-        buckets.timed = kept
         return hidden
     end
+    -- v20.43.67 name kept as alias for callers/tests; same shared function.
+    HiddenContentPredictor.filterTimedHits = HiddenContentPredictor.filterPresentHits
 
     -- v20.43.6: (J) HIDDEN / DISABLED UI PRE-SCAN (pre-pop, read-only)
     -- Reads PlayerGui + StarterGui + Workspace GUI text labels including
@@ -17033,10 +17077,14 @@ do
         -- once; display prefers the runtime Players.<me> path.
         HiddenContentPredictor.dedupeMirrorHits(buckets)
 
-        -- v20.43.67: TIMED bucket lists only names that do NOT exist at scan
-        -- time (present timed waits are normal engine waits and are hidden,
-        -- with a count in the header). Dynamic prefixes cannot be checked.
-        local timedPresentHidden = HiddenContentPredictor.filterTimedHits(buckets)
+        -- v20.43.68: shared exists-at-scan filter for all buckets (hides only
+        -- parent-resolved + exact-child-present entries; count in header).
+        local existingHidden = HiddenContentPredictor.filterPresentHits(buckets)
+        local streamingEnabled = false
+        pcall(function()
+            local wsInst = hcpFindInstanceByPath("workspace")
+            if wsInst then streamingEnabled = wsInst.StreamingEnabled == true end
+        end)
 
         -- v20.43.3: Giftsplosion preload — winter-keyword hits sort first within
         -- each bucket (bucket semantics unchanged; evidence marking only).
@@ -17050,11 +17098,9 @@ do
             table.sort(list, function(a, b)
                 local aw, bw = a.winterWord ~= nil, b.winterWord ~= nil
                 if aw ~= bw then return aw end
-                if bname == "timed" then
-                    local au = a.timedUnknownParent == true
-                    local bu = b.timedUnknownParent == true
-                    if au ~= bu then return not au end
-                end
+                local au = a.presentUnknownParent == true or a.timedUnknownParent == true
+                local bu = b.presentUnknownParent == true or b.timedUnknownParent == true
+                if au ~= bu then return not au end
                 return (a._ord or 0) < (b._ord or 0)
             end)
         end
@@ -17071,9 +17117,9 @@ do
         push(string.format("   client scripts: %d candidate(s) · scanned %d · source read %d · skipped %d%s",
             stats.candidates, stats.scanned, stats.sourceRead, stats.sourceSkipped,
             stats.budgetCut and " · budget cut" or ""))
-        push(string.format("   hits: strong %d · medium %d · timed %d · weak %d · dynamic-prefix %d · winter-marked %d  (dropped: stop %d · parent-filter %d · non-static timeout %d · timed-present %d)",
+        push(string.format("   hits: strong %d · medium %d · timed %d · weak %d · dynamic-prefix %d · winter-marked %d  (dropped: stop %d · parent-filter %d · non-static timeout %d · existing-hidden %d)",
             #buckets.strong, #buckets.medium, #buckets.timed, #buckets.weak, stats.dynamicPrefixes or 0,
-            winterMarked, stats.droppedStop, stats.droppedParent, stats.droppedTimeout, timedPresentHidden))
+            winterMarked, stats.droppedStop, stats.droppedParent, stats.droppedTimeout, existingHidden))
         push(string.format("   winter-event preload: +2 relevance for %d winter keyword(s); marked hits sort first",
             #WINTER_EVENT_WORDS))
         push("")
@@ -17096,19 +17142,28 @@ do
                 local status, compound = nil, false
                 if h.parentPath and h.parentPath ~= "" then
                     local inst = hcpFindInstanceByPath(h.parentPath)
+                    local isWsPath = hcpIsWorkspacePath(h.parentPath)
+                    local streamNote = ""
+                    if streamingEnabled and isWsPath then
+                        streamNote = " · may just be streamed out"
+                    end
                     if inst then
-                        local okCh, kids = pcall(function() return #inst:GetChildren() end)
-                        if okCh and kids == 0 then
-                            status = "exists, empty"
+                        if h.dynamic then
+                            status = "exists; dynamic prefix not checked"
                         else
-                            status = "exists"
+                            local okC, ch = pcall(function() return inst:FindFirstChild(h.name) end)
+                            if okC and ch then
+                                status = "exists"
+                            else
+                                status = "parent exists, expected child not found at scan time" .. streamNote
+                            end
                         end
-                    elseif hcpIsWorkspacePath(h.parentPath) then
+                    elseif isWsPath then
                         if (h.hops or 0) >= 2 then
                             compound = true
-                            status = "NOT in workspace yet — compound evidence"
+                            status = "NOT in workspace yet — compound evidence" .. streamNote
                         else
-                            status = "NOT in workspace yet"
+                            status = "NOT in workspace yet" .. streamNote
                         end
                     else
                         status = "not present at scan time"
@@ -17116,7 +17171,7 @@ do
                     push(string.format("    parent: %s  [%s]", h.parentPath, status))
                 else
                     local note = h.unresolved or "resolver chain did not resolve"
-                    if h.timedUnknownParent then
+                    if h.presentUnknownParent or h.timedUnknownParent then
                         push(string.format("    parent: unknown  [not checked, parent unknown - %s]", note))
                     else
                         push(string.format("    parent: unknown  [resolver chain hit %s]", note))
